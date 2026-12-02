@@ -7,14 +7,6 @@ export interface GalleryPreset {
 
 export const BUILTIN_GALLERY: GalleryPreset[] = [
   { label: 'স্টোর লোগো', url: GENERATED_ASSETS.logo },
-  { label: 'প্রোফাইল ছবি', url: GENERATED_ASSETS.profile },
-  { label: 'হিরো ব্যানার', url: GENERATED_ASSETS.hero },
-  { label: 'অফার ব্যানার', url: GENERATED_ASSETS.offer },
-  { label: 'পাঞ্জাবি', url: GENERATED_ASSETS.panjabi },
-  { label: 'জামদানি শাড়ি', url: GENERATED_ASSETS.jamdani },
-  { label: 'লেদার ব্যাগ', url: GENERATED_ASSETS.leatherBag },
-  { label: 'লিনেন কুর্তি', url: GENERATED_ASSETS.kurti },
-  { label: 'রিস্টওয়াচ', url: GENERATED_ASSETS.watch },
 ];
 
 export async function compressImageFileToDataUrl(

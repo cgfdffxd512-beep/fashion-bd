@@ -18,9 +18,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
-  DEFAULT_CATEGORIES,
   DEFAULT_PAGES,
-  DEFAULT_PRODUCTS,
   DEFAULT_SETTINGS,
   type AdminUser,
   type Category,
@@ -32,6 +30,7 @@ import {
   type SiteSettings,
 } from '../types/store';
 import {
+  auth,
   db,
   handleFirestoreError,
   isQuotaExceededError,
@@ -39,6 +38,24 @@ import {
 } from './firebase';
 
 type QuotaCallback = () => void;
+
+const CACHE_VERSION = '2';
+
+function ensureCleanCacheVersion(): void {
+  try {
+    if (localStorage.getItem('fbd_cache_version') !== CACHE_VERSION) {
+      localStorage.removeItem('fbd_cache_settings');
+      localStorage.removeItem('fbd_cache_categories');
+      localStorage.removeItem('fbd_cache_products');
+      localStorage.removeItem('fbd_cache_pages');
+      localStorage.setItem('fbd_cache_version', CACHE_VERSION);
+    }
+  } catch {
+    // Ignore storage issues
+  }
+}
+
+ensureCleanCacheVersion();
 
 function readCache<T>(key: string, fallback: T): T {
   try {
@@ -52,6 +69,7 @@ function readCache<T>(key: string, fallback: T): T {
 function writeCache(key: string, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    localStorage.setItem('fbd_cache_version', CACHE_VERSION);
   } catch {
     // Ignore storage quota errors
   }
@@ -60,6 +78,10 @@ function writeCache(key: string, value: unknown): void {
 function getTimestampMillis(ts: unknown): number {
   if (!ts) return 0;
   if (ts instanceof Date) return ts.getTime();
+  if (typeof ts === 'string' || typeof ts === 'number') {
+    const ms = new Date(ts).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
   if (typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
     return (ts as { toMillis: () => number }).toMillis();
   }
@@ -67,6 +89,126 @@ function getTimestampMillis(ts: unknown): number {
     return (ts as { seconds: number }).seconds * 1000;
   }
   return 0;
+}
+
+export function normalizeStoreSettings(s?: Partial<SiteSettings> | null): SiteSettings {
+  const merged = { ...DEFAULT_SETTINGS, ...(s || {}) };
+  return {
+    ...merged,
+    whatsappNumber:
+      !merged.whatsappNumber || merged.whatsappNumber === '8801700000000'
+        ? DEFAULT_SETTINGS.whatsappNumber
+        : merged.whatsappNumber,
+  };
+}
+
+export interface InitialStoreSnapshot {
+  settings: SiteSettings;
+  categories: Category[];
+  products: Product[];
+  pages: CustomPage[];
+  hasCachedCatalog: boolean;
+}
+
+export function readInitialStoreSnapshot(): InitialStoreSnapshot {
+  const cachedSettings = readCache<SiteSettings | null>('fbd_cache_settings', null);
+  const cachedCategories = readCache<Category[] | null>('fbd_cache_categories', null);
+  const cachedProducts = readCache<Product[] | null>('fbd_cache_products', null);
+  const cachedPages = readCache<CustomPage[] | null>('fbd_cache_pages', null);
+
+  const hasCachedCatalog = Boolean(
+    cachedSettings && cachedProducts && cachedProducts.length > 0
+  );
+
+  return {
+    settings: normalizeStoreSettings(cachedSettings),
+    categories: cachedCategories || [],
+    products: cachedProducts || [],
+    pages: cachedPages || DEFAULT_PAGES,
+    hasCachedCatalog,
+  };
+}
+
+export async function fetchStorefrontBootstrap(): Promise<{
+  ok: boolean;
+  quotaLimited?: boolean;
+  settings: SiteSettings | null;
+  categories: Category[];
+  products: Product[];
+  pages: CustomPage[];
+}> {
+  try {
+    const resp = await fetch('/api/storefront-bootstrap', { cache: 'no-store' });
+    if (!resp.ok) {
+      return { ok: false, settings: null, categories: [], products: [], pages: [] };
+    }
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      quotaLimited?: boolean;
+      settings?: Partial<SiteSettings> | null;
+      categories?: Category[];
+      products?: Product[];
+      pages?: CustomPage[];
+    };
+
+    if (!data.ok) {
+      return {
+        ok: false,
+        quotaLimited: Boolean(data.quotaLimited),
+        settings: null,
+        categories: [],
+        products: [],
+        pages: [],
+      };
+    }
+
+    const settings = data.settings ? normalizeStoreSettings(data.settings) : null;
+    const categories = Array.isArray(data.categories) ? data.categories : [];
+    const products = Array.isArray(data.products) ? data.products : [];
+    const pages = Array.isArray(data.pages) ? data.pages : [];
+
+    if (settings) writeCache('fbd_cache_settings', settings);
+    if (categories.length > 0) writeCache('fbd_cache_categories', categories);
+    if (products.length > 0) writeCache('fbd_cache_products', products);
+    if (pages.length > 0) writeCache('fbd_cache_pages', pages);
+
+    return {
+      ok: true,
+      quotaLimited: Boolean(data.quotaLimited),
+      settings,
+      categories,
+      products,
+      pages,
+    };
+  } catch {
+    return { ok: false, settings: null, categories: [], products: [], pages: [] };
+  }
+}
+
+export async function syncServerCatalogCache(snapshot?: {
+  settings?: SiteSettings;
+  categories?: Category[];
+  products?: Product[];
+  pages?: CustomPage[];
+}): Promise<void> {
+  try {
+    const user = auth.currentUser;
+    if (!user) return;
+    const token = await user.getIdToken();
+    const payload = snapshot
+      ? snapshot
+      : { refresh: true };
+    await fetch('/api/storefront-cache/sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Non-blocking background sync
+  }
 }
 
 async function getExistingCreatedAt(ref: DocumentReference): Promise<unknown> {
@@ -159,37 +301,30 @@ export function subscribeSiteSettings(
   onLiveSync?: () => void
 ): Unsubscribe {
   const ref = doc(db, 'settings', 'site');
-  const normalizeSettings = (s: SiteSettings): SiteSettings => ({
-    ...s,
-    whatsappNumber:
-      !s.whatsappNumber || s.whatsappNumber === '8801700000000'
-        ? DEFAULT_SETTINGS.whatsappNumber
-        : s.whatsappNumber,
-  });
 
   return onSnapshot(
     ref,
     (snap) => {
       if (!snap.metadata.fromCache) onLiveSync?.();
       if (snap.exists()) {
-        const merged = normalizeSettings({
-          ...DEFAULT_SETTINGS,
-          ...(snap.data() as SiteSettings),
-        });
+        const merged = normalizeStoreSettings(snap.data() as SiteSettings);
         writeCache('fbd_cache_settings', merged);
         onData(merged);
       } else {
-        onData(normalizeSettings(readCache('fbd_cache_settings', DEFAULT_SETTINGS)));
+        const cached = readCache<SiteSettings | null>('fbd_cache_settings', null);
+        if (cached) onData(normalizeStoreSettings(cached));
       }
     },
     (error) => {
       if (isQuotaExceededError(error)) {
         onQuotaExceeded?.();
-        onData(normalizeSettings(readCache('fbd_cache_settings', DEFAULT_SETTINGS)));
+        const cached = readCache<SiteSettings | null>('fbd_cache_settings', null);
+        if (cached) onData(normalizeStoreSettings(cached));
         return;
       }
       console.warn('Settings listener fallback:', error.message);
-      onData(normalizeSettings(readCache('fbd_cache_settings', DEFAULT_SETTINGS)));
+      const cached = readCache<SiteSettings | null>('fbd_cache_settings', null);
+      if (cached) onData(normalizeStoreSettings(cached));
     }
   );
 }
@@ -205,7 +340,8 @@ export function subscribeCategories(
     (snap) => {
       if (!snap.metadata.fromCache) onLiveSync?.(snap.docs.length);
       if (snap.empty) {
-        onData(readCache('fbd_cache_categories', DEFAULT_CATEGORIES));
+        const cached = readCache<Category[]>('fbd_cache_categories', []);
+        if (cached.length > 0) onData(cached);
       } else {
         const list = snap.docs
           .map((d) => ({
@@ -220,7 +356,8 @@ export function subscribeCategories(
     (error) => {
       if (isQuotaExceededError(error)) {
         onQuotaExceeded?.();
-        onData(readCache('fbd_cache_categories', DEFAULT_CATEGORIES));
+        const cached = readCache<Category[]>('fbd_cache_categories', []);
+        if (cached.length > 0) onData(cached);
         return;
       }
       handleFirestoreError(error, OperationType.LIST, 'categories');
@@ -239,7 +376,8 @@ export function subscribeProducts(
     (snap) => {
       if (!snap.metadata.fromCache) onLiveSync?.(snap.docs.length);
       if (snap.empty) {
-        onData(readCache('fbd_cache_products', DEFAULT_PRODUCTS));
+        const cached = readCache<Product[]>('fbd_cache_products', []);
+        if (cached.length > 0) onData(cached);
       } else {
         const list = snap.docs
           .map((d) => ({
@@ -254,7 +392,8 @@ export function subscribeProducts(
     (error) => {
       if (isQuotaExceededError(error)) {
         onQuotaExceeded?.();
-        onData(readCache('fbd_cache_products', DEFAULT_PRODUCTS));
+        const cached = readCache<Product[]>('fbd_cache_products', []);
+        if (cached.length > 0) onData(cached);
         return;
       }
       handleFirestoreError(error, OperationType.LIST, 'products');
@@ -296,7 +435,7 @@ export function subscribePages(
   );
 }
 
-// --- Seed Initial Data for First-Time Admin Login ---
+// --- Seed Initial Settings Only When Brand New ---
 export async function ensureSeededStoreData(): Promise<void> {
   const settingsRef = doc(db, 'settings', 'site');
   try {
@@ -309,24 +448,6 @@ export async function ensureSeededStoreData(): Promise<void> {
       ...settingsClean,
       updatedAt: serverTimestamp(),
     });
-
-    for (const cat of DEFAULT_CATEGORIES) {
-      const { id, createdAt: _c, updatedAt: _cu, ...catData } = cat;
-      batch.set(doc(db, 'categories', id), {
-        ...catData,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    for (const prod of DEFAULT_PRODUCTS) {
-      const { id, createdAt: _c, updatedAt: _pu, ...prodData } = prod;
-      batch.set(doc(db, 'products', id), {
-        ...prodData,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
 
     for (const pg of DEFAULT_PAGES) {
       const { id, createdAt: _c, updatedAt: _gu, ...pgData } = pg;
@@ -347,46 +468,12 @@ export async function ensureSeededStoreData(): Promise<void> {
   }
 }
 
-export async function applyFashionBdPreset(): Promise<void> {
-  const settingsRef = doc(db, 'settings', 'site');
-  try {
-    const batch = writeBatch(db);
-    const { updatedAt: _u, ...settingsClean } = DEFAULT_SETTINGS;
-    batch.set(settingsRef, {
-      ...settingsClean,
-      updatedAt: serverTimestamp(),
-    });
-
-    for (const cat of DEFAULT_CATEGORIES) {
-      const { id, createdAt: _c, updatedAt: _cu, ...catData } = cat;
-      batch.set(doc(db, 'categories', id), {
-        ...catData,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    for (const prod of DEFAULT_PRODUCTS) {
-      const { id, createdAt: _c, updatedAt: _pu, ...prodData } = prod;
-      batch.set(doc(db, 'products', id), {
-        ...prodData,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'settings/site');
-  }
-}
-
 // --- Admin Settings Write ---
 export async function saveSiteSettings(settings: SiteSettings): Promise<void> {
   const ref = doc(db, 'settings', 'site');
   try {
     const payload = {
-      siteName: settings.siteName.trim().slice(0, 80) || 'আভিজাত্য',
+      siteName: settings.siteName.trim().slice(0, 80) || 'Fashion BD',
       tagline: settings.tagline.trim().slice(0, 160),
       logoUrl: settings.logoUrl.slice(0, 350000),
       profileImageUrl: settings.profileImageUrl.slice(0, 350000),
@@ -394,10 +481,10 @@ export async function saveSiteSettings(settings: SiteSettings): Promise<void> {
       themeMode: settings.themeMode,
       primaryColor: /^#[0-9a-fA-F]{6}$/.test(settings.primaryColor)
         ? settings.primaryColor
-        : '#0D4F3C',
+        : '#F97316',
       accentColor: /^#[0-9a-fA-F]{6}$/.test(settings.accentColor)
         ? settings.accentColor
-        : '#B45309',
+        : '#DB2777',
       surfaceStyle: settings.surfaceStyle,
       layoutStyle: settings.layoutStyle,
       fontStyle: settings.fontStyle,
@@ -440,6 +527,11 @@ export async function saveSiteSettings(settings: SiteSettings): Promise<void> {
       updatedAt: serverTimestamp(),
     };
     await setDoc(ref, payload);
+    writeCache('fbd_cache_settings', {
+      ...normalizeStoreSettings(settings),
+      updatedAt: new Date(),
+    });
+    void syncServerCatalogCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'settings/site');
   }
@@ -476,11 +568,12 @@ export async function saveCategory(
       createdAt,
       updatedAt: serverTimestamp(),
     });
-    const cached = readCache<Category[]>('fbd_cache_categories', DEFAULT_CATEGORIES);
+    const cached = readCache<Category[]>('fbd_cache_categories', []);
     const updated = existingId
       ? cached.map((c) => (c.id === id ? { ...c, ...cleanData, id } : c))
       : [...cached, { ...cleanData, id }];
     writeCache('fbd_cache_categories', updated);
+    void syncServerCatalogCache();
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `categories/${id}`);
@@ -490,11 +583,12 @@ export async function saveCategory(
 export async function removeCategory(id: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'categories', id));
-    const cached = readCache<Category[]>('fbd_cache_categories', DEFAULT_CATEGORIES);
+    const cached = readCache<Category[]>('fbd_cache_categories', []);
     writeCache(
       'fbd_cache_categories',
       cached.filter((c) => c.id !== id)
     );
+    void syncServerCatalogCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `categories/${id}`);
   }
@@ -536,11 +630,12 @@ export async function saveProduct(
       createdAt,
       updatedAt: serverTimestamp(),
     });
-    const cached = readCache<Product[]>('fbd_cache_products', DEFAULT_PRODUCTS);
+    const cached = readCache<Product[]>('fbd_cache_products', []);
     const updated = existingId
       ? cached.map((p) => (p.id === id ? { ...p, ...cleanData, id } : p))
       : [{ ...cleanData, id, createdAt: new Date() }, ...cached];
     writeCache('fbd_cache_products', updated);
+    void syncServerCatalogCache();
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `products/${id}`);
@@ -550,11 +645,12 @@ export async function saveProduct(
 export async function removeProduct(id: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'products', id));
-    const cached = readCache<Product[]>('fbd_cache_products', DEFAULT_PRODUCTS);
+    const cached = readCache<Product[]>('fbd_cache_products', []);
     writeCache(
       'fbd_cache_products',
       cached.filter((p) => p.id !== id)
     );
+    void syncServerCatalogCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `products/${id}`);
   }
@@ -579,7 +675,7 @@ export async function saveCustomPage(
       ? await getExistingCreatedAt(ref)
       : serverTimestamp();
 
-    await setDoc(ref, {
+    const cleanPageData = {
       title: page.title.trim().slice(0, 80),
       slug: safeSlug,
       content: page.content.slice(0, 8000),
@@ -587,9 +683,19 @@ export async function saveCustomPage(
       showInFooter: Boolean(page.showInFooter),
       sortOrder: Math.max(0, Number(page.sortOrder) || 0),
       isActive: Boolean(page.isActive),
+    };
+
+    await setDoc(ref, {
+      ...cleanPageData,
       createdAt,
       updatedAt: serverTimestamp(),
     });
+    const cached = readCache<CustomPage[]>('fbd_cache_pages', []);
+    const updated = existingId
+      ? cached.map((p) => (p.id === id ? { ...p, ...cleanPageData, id } : p))
+      : [...cached, { ...cleanPageData, id }];
+    writeCache('fbd_cache_pages', updated);
+    void syncServerCatalogCache();
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `pages/${id}`);
@@ -599,6 +705,12 @@ export async function saveCustomPage(
 export async function removeCustomPage(id: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'pages', id));
+    const cached = readCache<CustomPage[]>('fbd_cache_pages', []);
+    writeCache(
+      'fbd_cache_pages',
+      cached.filter((p) => p.id !== id)
+    );
+    void syncServerCatalogCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `pages/${id}`);
   }

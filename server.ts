@@ -8,6 +8,10 @@ dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const OWNER_EMAIL = 'cgfdffxd512@gmail.com';
+const CACHE_DIR = path.resolve(process.cwd(), '.cache');
+const SNAPSHOT_FILE = path.join(CACHE_DIR, 'storefront-snapshot.json');
+const BOOTSTRAP_TTL_MS = 3 * 60 * 1000;
 
 interface RawBodyRequest extends Request {
   rawBody?: Buffer;
@@ -178,18 +182,344 @@ function buildOrderMessageText(payload: {
   return lines.join('\n');
 }
 
+interface StorefrontCacheSnapshot {
+  updatedAt: number;
+  settings: Record<string, unknown> | null;
+  categories: Array<Record<string, unknown>>;
+  products: Array<Record<string, unknown>>;
+  pages: Array<Record<string, unknown>>;
+}
+
+interface FirestoreValue {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+  timestampValue?: string;
+  nullValue?: null;
+  arrayValue?: { values?: FirestoreValue[] };
+  mapValue?: { fields?: Record<string, FirestoreValue> };
+}
+
+function decodeFirestoreValue(val: FirestoreValue | undefined): unknown {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return val.stringValue ?? '';
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('timestampValue' in val) return val.timestampValue ?? '';
+  if ('nullValue' in val) return null;
+  if ('arrayValue' in val) {
+    return (val.arrayValue?.values || []).map((v) => decodeFirestoreValue(v));
+  }
+  if ('mapValue' in val) {
+    return decodeFirestoreFields(val.mapValue?.fields);
+  }
+  return undefined;
+}
+
+function decodeFirestoreFields(
+  fields?: Record<string, FirestoreValue>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!fields) return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeFirestoreValue(v);
+  }
+  return out;
+}
+
+function toTimestampMs(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'string' || typeof ts === 'number') {
+    const ms = new Date(ts).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  return 0;
+}
+
+let memoryCatalogCache: StorefrontCacheSnapshot | null = null;
+
+function readDiskSnapshot(): StorefrontCacheSnapshot | null {
+  if (memoryCatalogCache) return memoryCatalogCache;
+  try {
+    if (!fs.existsSync(SNAPSHOT_FILE)) return null;
+    const parsed = JSON.parse(
+      fs.readFileSync(SNAPSHOT_FILE, 'utf-8')
+    ) as StorefrontCacheSnapshot;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray(parsed.products) &&
+      Array.isArray(parsed.categories)
+    ) {
+      memoryCatalogCache = parsed;
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDiskSnapshot(snapshot: StorefrontCacheSnapshot): void {
+  memoryCatalogCache = snapshot;
+  try {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot), 'utf-8');
+  } catch (err) {
+    console.warn('Could not persist storefront cache:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function fetchFirestoreDocument(
+  fbCfg: FirebasePublicConfig,
+  docPath: string
+): Promise<Record<string, unknown> | null> {
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    fbCfg.projectId
+  )}/databases/${encodeURIComponent(
+    fbCfg.firestoreDatabaseId
+  )}/documents/${docPath}?key=${encodeURIComponent(fbCfg.apiKey)}`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  if (resp.status === 404) return null;
+  if (!resp.ok) {
+    throw new Error(`Firestore REST ${resp.status}`);
+  }
+  const json = (await resp.json()) as { fields?: Record<string, FirestoreValue> };
+  return decodeFirestoreFields(json.fields);
+}
+
+async function fetchFirestoreCollection(
+  fbCfg: FirebasePublicConfig,
+  collectionName: string
+): Promise<Array<Record<string, unknown>>> {
+  const items: Array<Record<string, unknown>> = [];
+  let pageToken = '';
+
+  do {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      fbCfg.projectId
+    )}/databases/${encodeURIComponent(
+      fbCfg.firestoreDatabaseId
+    )}/documents/${encodeURIComponent(collectionName)}?pageSize=300${tokenParam}&key=${encodeURIComponent(
+      fbCfg.apiKey
+    )}`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(6000) });
+    if (!resp.ok) {
+      throw new Error(`Firestore REST ${resp.status}`);
+    }
+    const json = (await resp.json()) as {
+      documents?: Array<{ name: string; fields?: Record<string, FirestoreValue> }>;
+      nextPageToken?: string;
+    };
+    for (const d of json.documents || []) {
+      const id = d.name.split('/').pop() || '';
+      items.push({ id, ...decodeFirestoreFields(d.fields) });
+    }
+    pageToken = json.nextPageToken || '';
+  } while (pageToken);
+
+  return items;
+}
+
+async function fetchCatalogFromFirestoreRest(): Promise<StorefrontCacheSnapshot | null> {
+  const fbCfg = loadFirebasePublicConfig();
+  if (!fbCfg) return null;
+
+  const [settings, rawCategories, rawProducts, rawPages] = await Promise.all([
+    fetchFirestoreDocument(fbCfg, 'settings/site'),
+    fetchFirestoreCollection(fbCfg, 'categories'),
+    fetchFirestoreCollection(fbCfg, 'products'),
+    fetchFirestoreCollection(fbCfg, 'pages'),
+  ]);
+
+  const categories = rawCategories.sort(
+    (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
+  );
+  const products = rawProducts.sort(
+    (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
+  );
+  const pages = rawPages.sort(
+    (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
+  );
+
+  const snapshot: StorefrontCacheSnapshot = {
+    updatedAt: Date.now(),
+    settings,
+    categories,
+    products,
+    pages,
+  };
+  writeDiskSnapshot(snapshot);
+  return snapshot;
+}
+
+async function verifyAdminFirebaseToken(idToken: string): Promise<boolean> {
+  const fbCfg = loadFirebasePublicConfig();
+  if (!fbCfg || !idToken) return false;
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
+        fbCfg.apiKey
+      )}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!resp.ok) return false;
+    const data = (await resp.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const user = data.users?.[0];
+    if (!user || !user.emailVerified || !user.localId) return false;
+    if (user.email === OWNER_EMAIL) return true;
+
+    // Check delegated admin record in Firestore
+    const adminUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      fbCfg.projectId
+    )}/databases/${encodeURIComponent(
+      fbCfg.firestoreDatabaseId
+    )}/documents/admins/${encodeURIComponent(user.localId)}?key=${encodeURIComponent(
+      fbCfg.apiKey
+    )}`;
+    const adminResp = await fetch(adminUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    return adminResp.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
   app.use(
     express.json({
-      limit: '100kb',
+      limit: '8mb',
       verify: (req, _res, buf) => {
         (req as RawBodyRequest).rawBody = buf;
       },
     })
   );
+
+  app.use('/api', (_req: Request, res: Response, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  // Public Storefront Bootstrap (fast cached live catalog for fresh/incognito sessions)
+  app.get('/api/storefront-bootstrap', async (_req: Request, res: Response) => {
+    const existing = readDiskSnapshot();
+    if (existing && Date.now() - existing.updatedAt < BOOTSTRAP_TTL_MS && (existing.products.length > 0 || existing.settings)) {
+      res.json({
+        ok: true,
+        source: 'server-cache',
+        settings: existing.settings,
+        categories: existing.categories,
+        products: existing.products,
+        pages: existing.pages,
+      });
+      return;
+    }
+
+    try {
+      const fresh = await fetchCatalogFromFirestoreRest();
+      if (fresh && (fresh.products.length > 0 || fresh.settings)) {
+        res.json({
+          ok: true,
+          source: 'firestore',
+          settings: fresh.settings,
+          categories: fresh.categories,
+          products: fresh.products,
+          pages: fresh.pages,
+        });
+        return;
+      }
+    } catch {
+      // Fallback to persisted disk snapshot if Firestore quota is temporarily exhausted
+    }
+
+    if (existing && (existing.products.length > 0 || existing.settings)) {
+      res.json({
+        ok: true,
+        source: 'server-cache-fallback',
+        quotaLimited: true,
+        settings: existing.settings,
+        categories: existing.categories,
+        products: existing.products,
+        pages: existing.pages,
+      });
+      return;
+    }
+
+    res.json({
+      ok: false,
+      quotaLimited: true,
+      settings: null,
+      categories: [],
+      products: [],
+      pages: [],
+    });
+  });
+
+  // Authenticated Admin Cache Refresh / Sync
+  app.post('/api/storefront-cache/sync', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization') || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const isAdmin = await verifyAdminFirebaseToken(token);
+    if (!isAdmin) {
+      res.status(403).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    if (body && body.refresh === true) {
+      try {
+        const fresh = await fetchCatalogFromFirestoreRest();
+        res.json({ ok: Boolean(fresh), count: fresh?.products.length || 0 });
+        return;
+      } catch {
+        res.json({ ok: false, quotaLimited: true });
+        return;
+      }
+    }
+
+    const settings =
+      body?.settings && typeof body.settings === 'object'
+        ? (body.settings as Record<string, unknown>)
+        : null;
+    const categories = Array.isArray(body?.categories)
+      ? (body.categories as Array<Record<string, unknown>>)
+      : [];
+    const products = Array.isArray(body?.products)
+      ? (body.products as Array<Record<string, unknown>>)
+      : [];
+    const pages = Array.isArray(body?.pages)
+      ? (body.pages as Array<Record<string, unknown>>)
+      : [];
+
+    if (!settings && products.length === 0) {
+      res.status(400).json({ ok: false, error: 'Empty snapshot payload' });
+      return;
+    }
+
+    writeDiskSnapshot({
+      updatedAt: Date.now(),
+      settings,
+      categories,
+      products,
+      pages,
+    });
+    res.json({ ok: true, count: products.length });
+  });
 
   // Health check (safe boolean status only, never exposes secrets)
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -498,6 +828,12 @@ async function startServer() {
   });
 
   if (!IS_PROD) {
+    app.use((req: Request, res: Response, next) => {
+      if (req.method === 'GET' && (!req.path.includes('.') || req.path === '/index.html')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
+      next();
+    });
     const { createServer } = await import('vite');
     const vite = await createServer({
       server: { middlewareMode: true },
@@ -506,8 +842,25 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader(
+              'Cache-Control',
+              'no-store, no-cache, must-revalidate, proxy-revalidate'
+            );
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader(
+        'Cache-Control',
+        'no-store, no-cache, must-revalidate, proxy-revalidate'
+      );
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

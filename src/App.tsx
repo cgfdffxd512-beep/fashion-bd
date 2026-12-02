@@ -16,7 +16,9 @@ import {
 import {
   checkIsAdminUser,
   ensureSeededStoreData,
+  fetchStorefrontBootstrap,
   refreshCatalogFromServer,
+  readInitialStoreSnapshot,
   subscribeAdminsOwner,
   subscribeAllOrdersAdmin,
   subscribeCategories,
@@ -25,20 +27,17 @@ import {
   subscribePages,
   subscribeProducts,
   subscribeSiteSettings,
+  syncServerCatalogCache,
 } from './lib/storeService';
-import {
-  DEFAULT_CATEGORIES,
-  DEFAULT_PAGES,
-  DEFAULT_PRODUCTS,
-  DEFAULT_SETTINGS,
-  type AdminUser,
-  type CartItem,
-  type Category,
-  type CustomerRecord,
-  type CustomPage,
-  type Order,
-  type Product,
-  type SiteSettings,
+import type {
+  AdminUser,
+  CartItem,
+  Category,
+  CustomerRecord,
+  CustomPage,
+  Order,
+  Product,
+  SiteSettings,
 } from './types/store';
 
 function updateMetaTag(selector: string, attr: string, content: string) {
@@ -59,16 +58,20 @@ function updateMetaTag(selector: string, attr: string, content: string) {
 }
 
 function StoreApp() {
+  const [initialSnapshot] = useState(() => readInitialStoreSnapshot());
   const [viewMode, setViewMode] = useState<'store' | 'admin'>('store');
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [isDelegatedAdmin, setIsDelegatedAdmin] = useState(false);
   const [authError, setAuthError] = useState('');
 
-  const [settings, setSettings] = useState<SiteSettings>(DEFAULT_SETTINGS);
-  const [categories, setCategories] = useState<Category[]>(DEFAULT_CATEGORIES);
-  const [products, setProducts] = useState<Product[]>(DEFAULT_PRODUCTS);
-  const [pages, setPages] = useState<CustomPage[]>(DEFAULT_PAGES);
+  const [settings, setSettings] = useState<SiteSettings>(initialSnapshot.settings);
+  const [categories, setCategories] = useState<Category[]>(initialSnapshot.categories);
+  const [products, setProducts] = useState<Product[]>(initialSnapshot.products);
+  const [pages, setPages] = useState<CustomPage[]>(initialSnapshot.pages);
+  const [catalogReady, setCatalogReady] = useState<boolean>(
+    initialSnapshot.hasCachedCatalog
+  );
 
   const [orders, setOrders] = useState<Order[]>([]);
   const [myOrders, setMyOrders] = useState<Order[]>([]);
@@ -112,12 +115,22 @@ function StoreApp() {
       if (result.data.categories.length > 0) setCategories(result.data.categories);
       if (result.data.products.length > 0) setProducts(result.data.products);
       if (result.data.pages.length > 0) setPages(result.data.pages);
+      setCatalogReady(true);
+      if (isAdmin && result.data.products.length > 0) {
+        void syncServerCatalogCache({
+          settings: result.data.settings || settings,
+          categories: result.data.categories,
+          products: result.data.products,
+          pages: result.data.pages,
+        });
+      }
       setSyncMessage(
         result.data.products.length > 0
           ? `Firestore থেকে ${result.data.products.length}টি পণ্য লোড হয়েছে।`
           : 'ডাটাবেস সংযুক্ত হয়েছে, তবে products কালেকশন খালি (০টি পণ্য)।'
       );
     } else {
+      setCatalogReady(true);
       if (result.isQuota) {
         setQuotaExceeded(true);
         setSyncStatus('quota');
@@ -129,27 +142,70 @@ function StoreApp() {
     setSyncingNow(false);
   };
 
-  // Startup connection check & public storefront subscriptions
+  // Startup server bootstrap + live Firestore subscriptions (never flashes demo products)
   useEffect(() => {
-    testConnection();
+    let active = true;
+
+    void fetchStorefrontBootstrap().then((boot) => {
+      if (!active) return;
+      if (boot.ok) {
+        if (boot.settings) setSettings(boot.settings);
+        if (boot.categories.length > 0) setCategories(boot.categories);
+        if (boot.products.length > 0) setProducts(boot.products);
+        if (boot.pages.length > 0) setPages(boot.pages);
+        if (boot.quotaLimited) {
+          setQuotaExceeded(true);
+          setSyncStatus('quota');
+        }
+        setCatalogReady(true);
+      } else if (boot.quotaLimited) {
+        setQuotaExceeded(true);
+        setSyncStatus('quota');
+      }
+    });
+
     const markQuota = () => {
       setQuotaExceeded(true);
       setSyncStatus('quota');
+      setCatalogReady(true);
     };
-    const unsubSettings = subscribeSiteSettings(setSettings, markQuota);
-    const unsubCategories = subscribeCategories(setCategories, markQuota);
+
+    const unsubSettings = subscribeSiteSettings(
+      (data) => {
+        setSettings(data);
+        setCatalogReady(true);
+      },
+      markQuota
+    );
+    const unsubCategories = subscribeCategories(
+      (list) => {
+        setCategories(list);
+      },
+      markQuota
+    );
     const unsubProducts = subscribeProducts(
-      setProducts,
+      (list) => {
+        setProducts(list);
+        setCatalogReady(true);
+      },
       markQuota,
       (count) => {
         setQuotaExceeded(false);
         setSyncStatus('live');
         setLiveProductCount(count);
+        setCatalogReady(true);
       }
     );
     const unsubPages = subscribePages(setPages, markQuota);
 
+    // Safety timeout so fresh incognito sessions never stay on a spinner indefinitely
+    const readyTimer = setTimeout(() => {
+      if (active) setCatalogReady(true);
+    }, 3500);
+
     return () => {
+      active = false;
+      clearTimeout(readyTimer);
       unsubSettings();
       unsubCategories();
       unsubProducts();
@@ -197,6 +253,7 @@ function StoreApp() {
     const markQuota = () => setQuotaExceeded(true);
 
     if (isAdmin && viewMode === 'admin') {
+      void testConnection();
       const unsubOrders = subscribeAllOrdersAdmin(setOrders, markQuota);
       const unsubCustomers = subscribeCustomersAdmin(setCustomers, markQuota);
       const unsubAdmins = isPrimaryOwner
@@ -215,6 +272,13 @@ function StoreApp() {
     }
     return undefined;
   }, [authReady, user, isAdmin, isPrimaryOwner, viewMode]);
+
+  // Keep server-side public catalog snapshot warmed whenever an admin has live data
+  useEffect(() => {
+    if (isAdmin && user && products.length > 0) {
+      void syncServerCatalogCache({ settings, categories, products, pages });
+    }
+  }, [isAdmin, user, settings, categories, products, pages]);
 
   // Persist Cart Locally
   useEffect(() => {
@@ -488,28 +552,76 @@ function StoreApp() {
           </div>
         </div>
       )}
-      <Storefront
-        settings={settings}
-        categories={categories}
-        products={products}
-        pages={pages}
-        cart={cart}
-        user={user}
-        isAdmin={isAdmin}
-        myOrders={myOrders}
-        onAddToCart={handleAddToCart}
-        onOpenCart={() => {
-          setCartInitialStep('cart');
-          setCartOpen(true);
-        }}
-        onOpenCheckout={() => {
-          setCartInitialStep(cart.length > 0 ? 'checkout' : 'cart');
-          setCartOpen(true);
-        }}
-        onOpenAdmin={() => setViewMode('admin')}
-        onSignIn={handleSignIn}
-        onSignOut={handleSignOut}
-      />
+      {!catalogReady ? (
+        <div className="min-h-screen bg-[#F8F9FB] dark:bg-slate-950">
+          <header
+            className="h-16 rounded-b-2xl shadow-md px-4 sm:px-6 flex items-center justify-between text-white"
+            style={{
+              background: `linear-gradient(135deg, ${settings.primaryColor} 0%, #EA580C 100%)`,
+            }}
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-white overflow-hidden flex items-center justify-center shrink-0">
+                <img
+                  src={settings.logoUrl}
+                  alt={settings.siteName}
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div>
+                <div className="text-base sm:text-lg font-bold leading-tight">
+                  {settings.siteName}
+                </div>
+                <div className="text-[11px] text-white/90">{settings.tagline}</div>
+              </div>
+            </div>
+          </header>
+          <div className="max-w-7xl mx-auto px-3 sm:px-6 pt-6 space-y-6">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              {[0, 1, 2, 3].map((i) => (
+                <div
+                  key={i}
+                  className="h-20 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 animate-pulse"
+                />
+              ))}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+              {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+                <div
+                  key={i}
+                  className="h-60 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 animate-pulse"
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <Storefront
+          settings={settings}
+          categories={categories}
+          products={products}
+          pages={pages}
+          cart={cart}
+          user={user}
+          isAdmin={isAdmin}
+          myOrders={myOrders}
+          onAddToCart={handleAddToCart}
+          onOpenCart={() => {
+            setCartInitialStep('cart');
+            setCartOpen(true);
+          }}
+          onOpenCheckout={() => {
+            setCartInitialStep(cart.length > 0 ? 'checkout' : 'cart');
+            setCartOpen(true);
+          }}
+          onOpenAdmin={() => setViewMode('admin')}
+          onSignIn={handleSignIn}
+          onSignOut={handleSignOut}
+          quotaExceeded={quotaExceeded}
+          syncingNow={syncingNow}
+          onRetrySync={handleRetrySync}
+        />
+      )}
 
       <CartCheckoutDrawer
         isOpen={cartOpen}

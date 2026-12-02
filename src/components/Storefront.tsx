@@ -53,6 +53,9 @@ interface StorefrontProps {
   onOpenAdmin: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
+  quotaExceeded?: boolean;
+  syncingNow?: boolean;
+  onRetrySync?: () => void;
 }
 
 const PASTEL_BOX_TINTS = [
@@ -117,6 +120,9 @@ export function Storefront({
   onOpenAdmin,
   onSignIn,
   onSignOut,
+  quotaExceeded = false,
+  syncingNow = false,
+  onRetrySync,
 }: StorefrontProps) {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -892,25 +898,46 @@ export function Storefront({
                   </section>
                 )}
 
-              {/* Empty State when Search has no results */}
+              {/* Empty State when Search has no results or Quota Temporarily Blocks Initial Load */}
               {effectiveSelectedCategoryId === 'all' && activeProducts.length === 0 && (
                 <div
                   className={`border ${cardSurfaceClass} rounded-2xl p-10 text-center space-y-3`}
                 >
-                  <p className="text-sm text-slate-500">
-                    কোনো পণ্য পাওয়া যায়নি।
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      handleSelectCategory('all');
-                    }}
-                    className="px-4 py-2 text-xs font-semibold rounded-xl text-white"
-                    style={{ backgroundColor: settings.primaryColor }}
-                  >
-                    সব পণ্য দেখুন
-                  </button>
+                  {quotaExceeded && products.length === 0 && !searchQuery ? (
+                    <>
+                      <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                        ডাটাবেস সাময়িকভাবে লোড হচ্ছে না, পুনরায় চেষ্টা করুন।
+                      </p>
+                      {onRetrySync && (
+                        <button
+                          type="button"
+                          disabled={syncingNow}
+                          onClick={onRetrySync}
+                          className="px-4 py-2 text-xs font-semibold rounded-xl text-white disabled:opacity-60"
+                          style={{ backgroundColor: settings.primaryColor }}
+                        >
+                          {syncingNow ? 'লোড হচ্ছে...' : 'পুনরায় চেষ্টা করুন'}
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm text-slate-500">
+                        কোনো পণ্য পাওয়া যায়নি।
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          handleSelectCategory('all');
+                        }}
+                        className="px-4 py-2 text-xs font-semibold rounded-xl text-white"
+                        style={{ backgroundColor: settings.primaryColor }}
+                      >
+                        সব পণ্য দেখুন
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>

@@ -54,6 +54,7 @@ interface StorefrontProps {
   onSignIn: () => void;
   onSignOut: () => void;
   quotaExceeded?: boolean;
+  dbErrorKind?: 'none' | 'quota' | 'network';
   syncingNow?: boolean;
   onRetrySync?: () => void;
 }
@@ -121,6 +122,7 @@ export function Storefront({
   onSignIn,
   onSignOut,
   quotaExceeded = false,
+  dbErrorKind = 'none',
   syncingNow = false,
   onRetrySync,
 }: StorefrontProps) {
@@ -898,15 +900,22 @@ export function Storefront({
                   </section>
                 )}
 
-              {/* Empty State when Search has no results or Quota Temporarily Blocks Initial Load */}
+              {/* Empty State when Search has no results or Database Temporarily Unavailable */}
               {effectiveSelectedCategoryId === 'all' && activeProducts.length === 0 && (
                 <div
-                  className={`border ${cardSurfaceClass} rounded-2xl p-10 text-center space-y-3`}
+                  className={`border ${cardSurfaceClass} rounded-2xl p-8 sm:p-10 text-center space-y-3`}
                 >
-                  {quotaExceeded && products.length === 0 && !searchQuery ? (
+                  {(quotaExceeded || dbErrorKind !== 'none') && products.length === 0 && !searchQuery ? (
                     <>
-                      <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
-                        ডাটাবেস সাময়িকভাবে লোড হচ্ছে না, পুনরায় চেষ্টা করুন।
+                      <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                        {dbErrorKind === 'network'
+                          ? 'ডাটাবেসের সাথে সংযোগ করা যাচ্ছে না, ইন্টারনেট সংযোগ পরীক্ষা করে পুনরায় চেষ্টা করুন।'
+                          : 'ডাটাবেস সাময়িকভাবে লোড হচ্ছে না (দৈনিক ফ্রি রিড কোটা পূর্ণ হয়েছে), অনুগ্রহ করে পরে আবার চেষ্টা করুন।'}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                        {dbErrorKind === 'network'
+                          ? 'অনুগ্রহ করে ব্রাউজার রিফ্রেশ করুন অথবা নিচের বাটনে ক্লিক করে পুনরায় চেষ্টা করুন।'
+                          : 'Firestore ফ্রি টিয়ারের দৈনিক রিড সীমা শেষ হয়ে যাওয়ায় নতুন ব্রাউজারে পণ্যগুলো সাময়িকভাবে লোড হচ্ছে না। আগামীকাল কোটা রিসেট হলে অথবা ডাটাবেস আপগ্রেড করলে সকল পণ্য স্বয়ংক্রিয়ভাবে চালু হবে।'}
                       </p>
                       {onRetrySync && (
                         <button

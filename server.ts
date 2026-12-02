@@ -11,7 +11,8 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const OWNER_EMAIL = 'cgfdffxd512@gmail.com';
 const CACHE_DIR = path.resolve(process.cwd(), '.cache');
 const SNAPSHOT_FILE = path.join(CACHE_DIR, 'storefront-snapshot.json');
-const BOOTSTRAP_TTL_MS = 3 * 60 * 1000;
+const BOOTSTRAP_TTL_MS = 15 * 60 * 1000;
+const QUOTA_COOLDOWN_MS = 60 * 1000;
 
 interface RawBodyRequest extends Request {
   rawBody?: Buffer;
@@ -238,7 +239,31 @@ function toTimestampMs(ts: unknown): number {
   return 0;
 }
 
+class FirestoreRestError extends Error {
+  status: number;
+  isQuota: boolean;
+
+  constructor(status: number, message: string, isQuota: boolean) {
+    super(message);
+    this.status = status;
+    this.isQuota = isQuota;
+  }
+}
+
+async function parseFirestoreError(resp: globalThis.Response): Promise<FirestoreRestError> {
+  const body = await resp.text().catch(() => '');
+  const lower = body.toLowerCase();
+  const isQuota =
+    resp.status === 429 ||
+    lower.includes('quota') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('free daily read units');
+  return new FirestoreRestError(resp.status, body.slice(0, 400) || `HTTP ${resp.status}`, isQuota);
+}
+
 let memoryCatalogCache: StorefrontCacheSnapshot | null = null;
+let inflightBootstrapFetch: Promise<StorefrontCacheSnapshot | null> | null = null;
+let lastQuotaErrorAt = 0;
 
 function readDiskSnapshot(): StorefrontCacheSnapshot | null {
   if (memoryCatalogCache) return memoryCatalogCache;
@@ -281,10 +306,10 @@ async function fetchFirestoreDocument(
   )}/databases/${encodeURIComponent(
     fbCfg.firestoreDatabaseId
   )}/documents/${docPath}?key=${encodeURIComponent(fbCfg.apiKey)}`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const resp = await fetch(url, { signal: AbortSignal.timeout(6000) });
   if (resp.status === 404) return null;
   if (!resp.ok) {
-    throw new Error(`Firestore REST ${resp.status}`);
+    throw await parseFirestoreError(resp);
   }
   const json = (await resp.json()) as { fields?: Record<string, FirestoreValue> };
   return decodeFirestoreFields(json.fields);
@@ -306,9 +331,9 @@ async function fetchFirestoreCollection(
     )}/documents/${encodeURIComponent(collectionName)}?pageSize=300${tokenParam}&key=${encodeURIComponent(
       fbCfg.apiKey
     )}`;
-    const resp = await fetch(url, { signal: AbortSignal.timeout(6000) });
+    const resp = await fetch(url, { signal: AbortSignal.timeout(7000) });
     if (!resp.ok) {
-      throw new Error(`Firestore REST ${resp.status}`);
+      throw await parseFirestoreError(resp);
     }
     const json = (await resp.json()) as {
       documents?: Array<{ name: string; fields?: Record<string, FirestoreValue> }>;
@@ -325,35 +350,48 @@ async function fetchFirestoreCollection(
 }
 
 async function fetchCatalogFromFirestoreRest(): Promise<StorefrontCacheSnapshot | null> {
-  const fbCfg = loadFirebasePublicConfig();
-  if (!fbCfg) return null;
+  if (inflightBootstrapFetch) {
+    return inflightBootstrapFetch;
+  }
 
-  const [settings, rawCategories, rawProducts, rawPages] = await Promise.all([
-    fetchFirestoreDocument(fbCfg, 'settings/site'),
-    fetchFirestoreCollection(fbCfg, 'categories'),
-    fetchFirestoreCollection(fbCfg, 'products'),
-    fetchFirestoreCollection(fbCfg, 'pages'),
-  ]);
+  inflightBootstrapFetch = (async () => {
+    const fbCfg = loadFirebasePublicConfig();
+    if (!fbCfg) return null;
 
-  const categories = rawCategories.sort(
-    (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
-  );
-  const products = rawProducts.sort(
-    (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
-  );
-  const pages = rawPages.sort(
-    (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
-  );
+    const [settings, rawCategories, rawProducts, rawPages] = await Promise.all([
+      fetchFirestoreDocument(fbCfg, 'settings/site'),
+      fetchFirestoreCollection(fbCfg, 'categories'),
+      fetchFirestoreCollection(fbCfg, 'products'),
+      fetchFirestoreCollection(fbCfg, 'pages'),
+    ]);
 
-  const snapshot: StorefrontCacheSnapshot = {
-    updatedAt: Date.now(),
-    settings,
-    categories,
-    products,
-    pages,
-  };
-  writeDiskSnapshot(snapshot);
-  return snapshot;
+    const categories = rawCategories.sort(
+      (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
+    );
+    const products = rawProducts.sort(
+      (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
+    );
+    const pages = rawPages.sort(
+      (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
+    );
+
+    const snapshot: StorefrontCacheSnapshot = {
+      updatedAt: Date.now(),
+      settings,
+      categories,
+      products,
+      pages,
+    };
+    lastQuotaErrorAt = 0;
+    writeDiskSnapshot(snapshot);
+    return snapshot;
+  })();
+
+  try {
+    return await inflightBootstrapFetch;
+  } finally {
+    inflightBootstrapFetch = null;
+  }
 }
 
 async function verifyAdminFirebaseToken(idToken: string): Promise<boolean> {
@@ -410,15 +448,29 @@ async function startServer() {
     })
   );
 
-  app.use('/api', (_req: Request, res: Response, next) => {
+  app.use('/api', (req: Request, res: Response, next) => {
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
     next();
   });
 
   // Public Storefront Bootstrap (fast cached live catalog for fresh/incognito sessions)
-  app.get('/api/storefront-bootstrap', async (_req: Request, res: Response) => {
+  app.get('/api/storefront-bootstrap', async (req: Request, res: Response) => {
+    const force = req.query.force === '1';
     const existing = readDiskSnapshot();
-    if (existing && Date.now() - existing.updatedAt < BOOTSTRAP_TTL_MS && (existing.products.length > 0 || existing.settings)) {
+
+    if (
+      !force &&
+      existing &&
+      Date.now() - existing.updatedAt < BOOTSTRAP_TTL_MS &&
+      (existing.products.length > 0 || existing.settings)
+    ) {
       res.json({
         ok: true,
         source: 'server-cache',
@@ -429,6 +481,36 @@ async function startServer() {
       });
       return;
     }
+
+    if (!force && lastQuotaErrorAt > 0 && Date.now() - lastQuotaErrorAt < QUOTA_COOLDOWN_MS) {
+      if (existing && (existing.products.length > 0 || existing.settings)) {
+        res.json({
+          ok: true,
+          source: 'server-cache-fallback',
+          quotaLimited: true,
+          settings: existing.settings,
+          categories: existing.categories,
+          products: existing.products,
+          pages: existing.pages,
+        });
+        return;
+      }
+      res.json({
+        ok: false,
+        quotaLimited: true,
+        errorCode: 'QUOTA_EXCEEDED',
+        settings: null,
+        categories: [],
+        products: [],
+        pages: [],
+      });
+      return;
+    }
+
+    let isQuotaErr = false;
+    let errorCode: 'QUOTA_EXCEEDED' | 'PERMISSION_DENIED' | 'FIRESTORE_UNAVAILABLE' =
+      'FIRESTORE_UNAVAILABLE';
+    let errorDetail = '';
 
     try {
       const fresh = await fetchCatalogFromFirestoreRest();
@@ -443,15 +525,39 @@ async function startServer() {
         });
         return;
       }
-    } catch {
-      // Fallback to persisted disk snapshot if Firestore quota is temporarily exhausted
+      if (fresh) {
+        res.json({
+          ok: true,
+          source: 'firestore',
+          settings: null,
+          categories: fresh.categories,
+          products: fresh.products,
+          pages: fresh.pages,
+        });
+        return;
+      }
+    } catch (err) {
+      if (err instanceof FirestoreRestError) {
+        isQuotaErr = err.isQuota;
+        errorCode = err.isQuota
+          ? 'QUOTA_EXCEEDED'
+          : err.status === 403
+            ? 'PERMISSION_DENIED'
+            : 'FIRESTORE_UNAVAILABLE';
+        errorDetail = err.message;
+      } else {
+        errorDetail = err instanceof Error ? err.message : String(err);
+      }
+      if (isQuotaErr) {
+        lastQuotaErrorAt = Date.now();
+      }
     }
 
     if (existing && (existing.products.length > 0 || existing.settings)) {
       res.json({
         ok: true,
         source: 'server-cache-fallback',
-        quotaLimited: true,
+        quotaLimited: isQuotaErr,
         settings: existing.settings,
         categories: existing.categories,
         products: existing.products,
@@ -462,7 +568,9 @@ async function startServer() {
 
     res.json({
       ok: false,
-      quotaLimited: true,
+      quotaLimited: isQuotaErr,
+      errorCode,
+      errorDetail: errorDetail.slice(0, 220),
       settings: null,
       categories: [],
       products: [],

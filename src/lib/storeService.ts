@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocFromCache,
   getDocFromServer,
+  getDocsFromCache,
   getDocsFromServer,
   onSnapshot,
   orderBy,
@@ -129,22 +130,48 @@ export function readInitialStoreSnapshot(): InitialStoreSnapshot {
   };
 }
 
-export async function fetchStorefrontBootstrap(): Promise<{
+export type BootstrapErrorCode =
+  | 'QUOTA_EXCEEDED'
+  | 'PERMISSION_DENIED'
+  | 'FIRESTORE_UNAVAILABLE'
+  | 'API_UNAVAILABLE';
+
+export async function fetchStorefrontBootstrap(options?: {
+  force?: boolean;
+}): Promise<{
   ok: boolean;
+  source?: string;
   quotaLimited?: boolean;
+  errorCode?: BootstrapErrorCode;
+  errorDetail?: string;
   settings: SiteSettings | null;
   categories: Category[];
   products: Product[];
   pages: CustomPage[];
 }> {
   try {
-    const resp = await fetch('/api/storefront-bootstrap', { cache: 'no-store' });
-    if (!resp.ok) {
-      return { ok: false, settings: null, categories: [], products: [], pages: [] };
+    const endpoint = options?.force
+      ? '/api/storefront-bootstrap?force=1'
+      : '/api/storefront-bootstrap';
+    const resp = await fetch(endpoint, { cache: 'no-store' });
+    const contentType = resp.headers.get('content-type') || '';
+    if (!resp.ok || !contentType.includes('application/json')) {
+      return {
+        ok: false,
+        errorCode: 'API_UNAVAILABLE',
+        errorDetail: `HTTP ${resp.status}`,
+        settings: null,
+        categories: [],
+        products: [],
+        pages: [],
+      };
     }
     const data = (await resp.json()) as {
       ok?: boolean;
+      source?: string;
       quotaLimited?: boolean;
+      errorCode?: BootstrapErrorCode;
+      errorDetail?: string;
       settings?: Partial<SiteSettings> | null;
       categories?: Category[];
       products?: Product[];
@@ -155,6 +182,8 @@ export async function fetchStorefrontBootstrap(): Promise<{
       return {
         ok: false,
         quotaLimited: Boolean(data.quotaLimited),
+        errorCode: data.errorCode || (data.quotaLimited ? 'QUOTA_EXCEEDED' : 'FIRESTORE_UNAVAILABLE'),
+        errorDetail: data.errorDetail,
         settings: null,
         categories: [],
         products: [],
@@ -174,14 +203,62 @@ export async function fetchStorefrontBootstrap(): Promise<{
 
     return {
       ok: true,
+      source: data.source,
       quotaLimited: Boolean(data.quotaLimited),
       settings,
       categories,
       products,
       pages,
     };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: 'API_UNAVAILABLE',
+      errorDetail: err instanceof Error ? err.message : String(err),
+      settings: null,
+      categories: [],
+      products: [],
+      pages: [],
+    };
+  }
+}
+
+export async function readBrowserIndexedDbFallback(): Promise<LiveSyncSnapshot | null> {
+  try {
+    const [settingsSnap, catSnap, prodSnap, pageSnap] = await Promise.all([
+      getDocFromCache(doc(db, 'settings', 'site')).catch(() => null),
+      getDocsFromCache(collection(db, 'categories')).catch(() => null),
+      getDocsFromCache(collection(db, 'products')).catch(() => null),
+      getDocsFromCache(collection(db, 'pages')).catch(() => null),
+    ]);
+
+    const settings = settingsSnap && settingsSnap.exists()
+      ? normalizeStoreSettings(settingsSnap.data() as SiteSettings)
+      : null;
+    const categories = catSnap
+      ? catSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Category, 'id'>) }))
+          .sort((a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0))
+      : [];
+    const products = prodSnap
+      ? prodSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) }))
+          .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt))
+      : [];
+    const pages = pageSnap
+      ? pageSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<CustomPage, 'id'>) }))
+          .sort((a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0))
+      : [];
+
+    if (!settings && products.length === 0) return null;
+    if (settings) writeCache('fbd_cache_settings', settings);
+    if (categories.length > 0) writeCache('fbd_cache_categories', categories);
+    if (products.length > 0) writeCache('fbd_cache_products', products);
+    if (pages.length > 0) writeCache('fbd_cache_pages', pages);
+    return { settings, categories, products, pages };
   } catch {
-    return { ok: false, settings: null, categories: [], products: [], pages: [] };
+    return null;
   }
 }
 
@@ -332,7 +409,8 @@ export function subscribeSiteSettings(
 export function subscribeCategories(
   onData: (categories: Category[]) => void,
   onQuotaExceeded?: QuotaCallback,
-  onLiveSync?: (count: number) => void
+  onLiveSync?: (count: number) => void,
+  onError?: (err: { isQuota: boolean; message: string }) => void
 ): Unsubscribe {
   const q = query(collection(db, 'categories'));
   return onSnapshot(
@@ -354,13 +432,18 @@ export function subscribeCategories(
       }
     },
     (error) => {
+      const msg = error instanceof Error ? error.message : String(error);
       if (isQuotaExceededError(error)) {
         onQuotaExceeded?.();
+        onError?.({ isQuota: true, message: msg });
         const cached = readCache<Category[]>('fbd_cache_categories', []);
         if (cached.length > 0) onData(cached);
         return;
       }
-      handleFirestoreError(error, OperationType.LIST, 'categories');
+      console.error('Categories subscription error:', msg);
+      onError?.({ isQuota: false, message: msg });
+      const cached = readCache<Category[]>('fbd_cache_categories', []);
+      if (cached.length > 0) onData(cached);
     }
   );
 }
@@ -368,7 +451,8 @@ export function subscribeCategories(
 export function subscribeProducts(
   onData: (products: Product[]) => void,
   onQuotaExceeded?: QuotaCallback,
-  onLiveSync?: (count: number) => void
+  onLiveSync?: (count: number) => void,
+  onError?: (err: { isQuota: boolean; message: string }) => void
 ): Unsubscribe {
   const q = query(collection(db, 'products'));
   return onSnapshot(
@@ -390,13 +474,18 @@ export function subscribeProducts(
       }
     },
     (error) => {
+      const msg = error instanceof Error ? error.message : String(error);
       if (isQuotaExceededError(error)) {
         onQuotaExceeded?.();
+        onError?.({ isQuota: true, message: msg });
         const cached = readCache<Product[]>('fbd_cache_products', []);
         if (cached.length > 0) onData(cached);
         return;
       }
-      handleFirestoreError(error, OperationType.LIST, 'products');
+      console.error('Products subscription error:', msg);
+      onError?.({ isQuota: false, message: msg });
+      const cached = readCache<Product[]>('fbd_cache_products', []);
+      if (cached.length > 0) onData(cached);
     }
   );
 }
@@ -430,7 +519,8 @@ export function subscribePages(
         onData(readCache('fbd_cache_pages', DEFAULT_PAGES));
         return;
       }
-      handleFirestoreError(error, OperationType.LIST, 'pages');
+      console.warn('Pages listener fallback:', error instanceof Error ? error.message : error);
+      onData(readCache('fbd_cache_pages', DEFAULT_PAGES));
     }
   );
 }

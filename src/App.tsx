@@ -17,6 +17,7 @@ import {
   checkIsAdminUser,
   ensureSeededStoreData,
   fetchStorefrontBootstrap,
+  readBrowserIndexedDbFallback,
   refreshCatalogFromServer,
   readInitialStoreSnapshot,
   subscribeAdminsOwner,
@@ -92,6 +93,7 @@ function StoreApp() {
   );
 
   const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [dbErrorKind, setDbErrorKind] = useState<'none' | 'quota' | 'network'>('none');
   const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
   const [syncStatus, setSyncStatus] = useState<'connecting' | 'live' | 'quota'>('connecting');
   const [liveProductCount, setLiveProductCount] = useState<number | null>(null);
@@ -106,9 +108,31 @@ function StoreApp() {
   const handleRetrySync = async () => {
     setSyncingNow(true);
     setSyncMessage('');
+
+    const boot = await fetchStorefrontBootstrap({ force: true });
+    if (boot.ok && (boot.products.length > 0 || boot.settings)) {
+      if (boot.settings) setSettings(boot.settings);
+      if (boot.categories.length > 0) setCategories(boot.categories);
+      if (boot.products.length > 0) setProducts(boot.products);
+      if (boot.pages.length > 0) setPages(boot.pages);
+      setQuotaExceeded(Boolean(boot.quotaLimited));
+      setDbErrorKind(boot.quotaLimited ? 'quota' : 'none');
+      setSyncStatus(boot.quotaLimited ? 'quota' : 'live');
+      setLiveProductCount(boot.products.length);
+      setCatalogReady(true);
+      setSyncMessage(
+        boot.products.length > 0
+          ? `${boot.products.length}টি পণ্য সফলভাবে লোড হয়েছে।`
+          : 'ডাটাবেস সংযুক্ত হয়েছে।'
+      );
+      setSyncingNow(false);
+      return;
+    }
+
     const result = await refreshCatalogFromServer();
     if (result.ok) {
       setQuotaExceeded(false);
+      setDbErrorKind('none');
       setSyncStatus('live');
       setLiveProductCount(result.data.products.length);
       if (result.data.settings) setSettings(result.data.settings);
@@ -133,22 +157,108 @@ function StoreApp() {
       setCatalogReady(true);
       if (result.isQuota) {
         setQuotaExceeded(true);
+        setDbErrorKind('quota');
         setSyncStatus('quota');
         setSyncMessage('Firestore দৈনিক রিড কোটা এখনো পূর্ণ আছে।');
       } else {
+        setDbErrorKind('network');
         setSyncMessage(`ডাটাবেস সিঙ্ক সমস্যা: ${result.message}`);
       }
     }
     setSyncingNow(false);
   };
 
-  // Startup server bootstrap + live Firestore subscriptions (never flashes demo products)
+  // Startup bootstrap-first loading: avoids redundant Firestore reads on fresh Chrome visits
   useEffect(() => {
     let active = true;
+    const unsubs: Array<() => void> = [];
 
-    void fetchStorefrontBootstrap().then((boot) => {
+    const attachClientCatalogListeners = () => {
+      if (unsubs.length > 0) return;
+
+      const markQuota = () => {
+        if (!active) return;
+        setQuotaExceeded(true);
+        setDbErrorKind('quota');
+        setSyncStatus('quota');
+        setCatalogReady(true);
+      };
+
+      const handleListenerError = (err: { isQuota: boolean; message: string }) => {
+        if (!active) return;
+        if (err.isQuota) {
+          markQuota();
+        } else {
+          setDbErrorKind((prev) => (prev === 'quota' ? 'quota' : 'network'));
+          setCatalogReady(true);
+        }
+      };
+
+      unsubs.push(
+        subscribeSiteSettings(
+          (data) => {
+            if (!active) return;
+            setSettings(data);
+            setCatalogReady(true);
+          },
+          markQuota
+        )
+      );
+      unsubs.push(
+        subscribeCategories(
+          (list) => {
+            if (!active) return;
+            setCategories(list);
+          },
+          markQuota,
+          undefined,
+          handleListenerError
+        )
+      );
+      unsubs.push(
+        subscribeProducts(
+          (list) => {
+            if (!active) return;
+            setProducts(list);
+            setDbErrorKind('none');
+            setCatalogReady(true);
+          },
+          markQuota,
+          (count) => {
+            if (!active) return;
+            setQuotaExceeded(false);
+            setDbErrorKind('none');
+            setSyncStatus('live');
+            setLiveProductCount(count);
+            setCatalogReady(true);
+          },
+          handleListenerError
+        )
+      );
+      unsubs.push(
+        subscribePages((list) => {
+          if (!active) return;
+          setPages(list);
+        }, markQuota)
+      );
+    };
+
+    const initializeCatalog = async () => {
+      if (!initialSnapshot.hasCachedCatalog) {
+        const idbSnap = await readBrowserIndexedDbFallback();
+        if (active && idbSnap && (idbSnap.products.length > 0 || idbSnap.settings)) {
+          if (idbSnap.settings) setSettings(idbSnap.settings);
+          if (idbSnap.categories.length > 0) setCategories(idbSnap.categories);
+          if (idbSnap.products.length > 0) setProducts(idbSnap.products);
+          if (idbSnap.pages.length > 0) setPages(idbSnap.pages);
+          setCatalogReady(true);
+        }
+      }
+
+      const boot = await fetchStorefrontBootstrap();
       if (!active) return;
-      if (boot.ok) {
+
+      if (boot.ok && (boot.products.length > 0 || boot.settings)) {
         if (boot.settings) setSettings(boot.settings);
         if (boot.categories.length > 0) setCategories(boot.categories);
         if (boot.products.length > 0) setProducts(boot.products);
@@ -156,62 +266,75 @@ function StoreApp() {
         if (boot.quotaLimited) {
           setQuotaExceeded(true);
           setSyncStatus('quota');
+          setDbErrorKind('quota');
+        } else {
+          setQuotaExceeded(false);
+          setDbErrorKind('none');
+          setSyncStatus('live');
+          setLiveProductCount(boot.products.length);
         }
         setCatalogReady(true);
-      } else if (boot.quotaLimited) {
+        return;
+      }
+
+      if (boot.errorCode === 'QUOTA_EXCEEDED') {
         setQuotaExceeded(true);
         setSyncStatus('quota');
+        setDbErrorKind('quota');
+        setCatalogReady(true);
+        return;
       }
-    });
 
-    const markQuota = () => {
-      setQuotaExceeded(true);
-      setSyncStatus('quota');
-      setCatalogReady(true);
+      // If /api/storefront-bootstrap is unavailable (e.g. static hosting) or empty,
+      // connect directly from browser to Firestore without requiring login.
+      attachClientCatalogListeners();
     };
 
-    const unsubSettings = subscribeSiteSettings(
-      (data) => {
-        setSettings(data);
-        setCatalogReady(true);
-      },
-      markQuota
-    );
-    const unsubCategories = subscribeCategories(
-      (list) => {
-        setCategories(list);
-      },
-      markQuota
-    );
-    const unsubProducts = subscribeProducts(
-      (list) => {
-        setProducts(list);
-        setCatalogReady(true);
-      },
-      markQuota,
-      (count) => {
-        setQuotaExceeded(false);
-        setSyncStatus('live');
-        setLiveProductCount(count);
-        setCatalogReady(true);
-      }
-    );
-    const unsubPages = subscribePages(setPages, markQuota);
+    void initializeCatalog();
 
     // Safety timeout so fresh incognito sessions never stay on a spinner indefinitely
     const readyTimer = setTimeout(() => {
       if (active) setCatalogReady(true);
-    }, 3500);
+    }, 4500);
 
     return () => {
       active = false;
       clearTimeout(readyTimer);
+      for (const u of unsubs) u();
+    };
+  }, [initialSnapshot.hasCachedCatalog]);
+
+  // Real-time catalog sync for signed-in Admins only
+  useEffect(() => {
+    if (!authReady || !isAdmin) return undefined;
+
+    const markQuota = () => {
+      setQuotaExceeded(true);
+      setSyncStatus('quota');
+      setDbErrorKind('quota');
+    };
+
+    const unsubSettings = subscribeSiteSettings(setSettings, markQuota);
+    const unsubCategories = subscribeCategories(setCategories, markQuota);
+    const unsubProducts = subscribeProducts(
+      setProducts,
+      markQuota,
+      (count) => {
+        setQuotaExceeded(false);
+        setDbErrorKind('none');
+        setSyncStatus('live');
+        setLiveProductCount(count);
+      }
+    );
+    const unsubPages = subscribePages(setPages, markQuota);
+
+    return () => {
       unsubSettings();
       unsubCategories();
       unsubProducts();
       unsubPages();
     };
-  }, []);
+  }, [authReady, isAdmin]);
 
   // Auth State & Role Resolution
   useEffect(() => {
@@ -618,6 +741,7 @@ function StoreApp() {
           onSignIn={handleSignIn}
           onSignOut={handleSignOut}
           quotaExceeded={quotaExceeded}
+          dbErrorKind={dbErrorKind}
           syncingNow={syncingNow}
           onRetrySync={handleRetrySync}
         />

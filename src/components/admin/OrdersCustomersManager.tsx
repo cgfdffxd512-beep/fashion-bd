@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { formatFirestoreUiError } from '../../lib/firebase';
 import {
   deleteCustomerAdmin,
   deleteOrderAdmin,
@@ -43,6 +44,7 @@ export function OrdersCustomersManager({
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [adminNoteInput, setAdminNoteInput] = useState('');
   const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
   // Customer CRM modal
   const [custModalOpen, setCustModalOpen] = useState(false);
@@ -140,6 +142,7 @@ export function OrdersCustomersManager({
     status: OrderStatus,
     note?: string
   ) => {
+    setErrorMsg('');
     setSaving(true);
     try {
       await updateOrderStatusAdmin(orderId, status, note);
@@ -150,6 +153,37 @@ export function OrdersCustomersManager({
           adminNote: note !== undefined ? note : selectedOrder.adminNote,
         });
       }
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUiError(err, 'অর্ডার স্ট্যাটাস পরিবর্তন করা যায়নি।')
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteOrder = async (orderId: string) => {
+    setErrorMsg('');
+    setSaving(true);
+    try {
+      await deleteOrderAdmin(orderId);
+      if (selectedOrder && selectedOrder.id === orderId) {
+        setSelectedOrder(null);
+      }
+    } catch (err) {
+      setErrorMsg(formatFirestoreUiError(err, 'অর্ডার ডিলিট করা যায়নি।'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteCustomer = async (custId: string) => {
+    setErrorMsg('');
+    setSaving(true);
+    try {
+      await deleteCustomerAdmin(custId);
+    } catch (err) {
+      setErrorMsg(formatFirestoreUiError(err, 'কাস্টমার মুছতে সমস্যা হয়েছে।'));
     } finally {
       setSaving(false);
     }
@@ -158,6 +192,7 @@ export function OrdersCustomersManager({
   const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!custName.trim() || !custPhone.trim()) return;
+    setErrorMsg('');
     setSaving(true);
     try {
       await saveCustomerAdmin(
@@ -171,6 +206,10 @@ export function OrdersCustomersManager({
         editingCustId
       );
       setCustModalOpen(false);
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUiError(err, 'কাস্টমারের তথ্য সংরক্ষণ করা যায়নি।')
+      );
     } finally {
       setSaving(false);
     }
@@ -203,6 +242,19 @@ export function OrdersCustomersManager({
             কাস্টমার যোগ করুন
           </button>
         </div>
+
+        {errorMsg && (
+          <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMsg('')}
+              className="underline font-semibold shrink-0"
+            >
+              বন্ধ করুন
+            </button>
+          </div>
+        )}
 
         <div className="relative max-w-md">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -279,7 +331,8 @@ export function OrdersCustomersManager({
                         {c.crmId && (
                           <button
                             type="button"
-                            onClick={() => deleteCustomerAdmin(c.crmId!)}
+                            disabled={saving}
+                            onClick={() => handleDeleteCustomer(c.crmId!)}
                             className="p-1 text-rose-600 dark:text-rose-400"
                             title="মুছুন"
                           >
@@ -393,6 +446,19 @@ export function OrdersCustomersManager({
         </p>
       </div>
 
+      {errorMsg && (
+        <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg('')}
+            className="underline font-semibold shrink-0"
+          >
+            বন্ধ করুন
+          </button>
+        </div>
+      )}
+
       {/* Filters */}
       <div className="flex flex-col md:flex-row gap-3">
         <div className="relative flex-1">
@@ -448,12 +514,18 @@ export function OrdersCustomersManager({
                   className="hover:bg-slate-50 dark:hover:bg-slate-800/50"
                 >
                   <td className="py-3 px-4 font-mono-num font-semibold text-xs">
-                    {ord.orderNumber}
+                    <div>{ord.orderNumber}</div>
+                    <div className="font-sans font-normal text-[11px] text-slate-500 max-w-[190px] truncate mt-0.5">
+                      {ord.items.map((i) => `${i.name} ×${i.quantity}`).join(', ')}
+                    </div>
                   </td>
                   <td className="py-3 px-4">
                     <div className="font-medium">{ord.customerName}</div>
                     <div className="text-xs text-slate-500 font-mono-num">
                       {ord.customerPhone}
+                    </div>
+                    <div className="text-[11px] text-slate-500 max-w-[200px] truncate">
+                      {ord.shippingAddress}
                     </div>
                   </td>
                   <td className="py-3 px-4 text-xs">
@@ -514,7 +586,7 @@ export function OrdersCustomersManager({
                       <button
                         type="button"
                         disabled={saving}
-                        onClick={() => deleteOrderAdmin(ord.id)}
+                        onClick={() => handleDeleteOrder(ord.id)}
                         className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400"
                         title="ডিলিট"
                       >

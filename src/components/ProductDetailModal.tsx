@@ -1,5 +1,6 @@
 import { MessageCircle, Minus, Plus, ShoppingBag, X } from 'lucide-react';
 import { useState } from 'react';
+import { formatWhatsAppDigits } from '../lib/storeService';
 import type { Product, SiteSettings } from '../types/store';
 import { SmartImage } from './SmartImage';
 
@@ -42,7 +43,7 @@ export function ProductDetailModal({
   const activeSize = selectedSize || product.sizes[0] || '';
   const activeColor = selectedColor || product.colors[0] || '';
 
-  const whatsappClean = settings.whatsappNumber.replace(/[^0-9]/g, '');
+  const whatsappClean = formatWhatsAppDigits(settings.whatsappNumber);
   const whatsappText = encodeURIComponent(
     `আসসালামু আলাইকুম, আমি "${product.name}" (SKU: ${product.sku || product.id}) অর্ডার করতে চাই। সাইজ: ${activeSize || 'N/A'}, কালার: ${activeColor || 'N/A'}, পরিমাণ: ${quantity}`
   );
@@ -54,26 +55,30 @@ export function ProductDetailModal({
           type="button"
           onClick={onClose}
           aria-label="বন্ধ করুন"
-          className="absolute top-4 right-4 z-10 p-2 rounded-full bg-white/90 dark:bg-slate-800/90 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 transition-colors"
+          className="absolute top-3 right-3 z-10 p-2 rounded-full bg-white/95 dark:bg-slate-800/95 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 transition-colors shadow-xs"
         >
           <X className="w-4 h-4" />
         </button>
 
-        {/* Left Image */}
-        <div className="md:w-1/2 bg-slate-100 dark:bg-slate-800 aspect-[4/3] md:aspect-auto">
-          <SmartImage
-            src={product.imageUrl}
-            alt={product.name}
-            fallbackLabel={product.name}
-            className="w-full h-full object-cover"
-          />
+        {/* Left Image (slightly more compact for clearer product details) */}
+        <div className="md:w-[40%] bg-slate-50 dark:bg-slate-800/60 p-4 sm:p-6 flex items-center justify-center shrink-0">
+          <div className="w-full max-w-[240px] sm:max-w-[280px] md:max-w-full aspect-square rounded-xl overflow-hidden bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700 shadow-xs">
+            <SmartImage
+              src={product.imageUrl}
+              alt={product.name}
+              fallbackLabel={product.name}
+              className="w-full h-full object-cover"
+            />
+          </div>
         </div>
 
         {/* Right Purchase Module */}
-        <div className="md:w-1/2 p-6 md:p-8 overflow-y-auto flex flex-col justify-between space-y-6">
-          <div className="space-y-4">
-            <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
-              <span>{product.categoryName}</span>
+        <div className="md:w-[60%] p-5 sm:p-6 md:p-7 overflow-y-auto flex flex-col justify-between space-y-5">
+          <div className="space-y-3.5">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-2 pr-8">
+              <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                {product.categoryName}
+              </span>
               {product.sku && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -82,11 +87,13 @@ export function ProductDetailModal({
               )}
             </div>
 
-            <h2 className="text-2xl font-bold leading-snug">{product.name}</h2>
+            <h2 className="text-xl sm:text-2xl font-bold leading-snug text-slate-900 dark:text-white">
+              {product.name}
+            </h2>
 
-            <div className="flex items-baseline gap-3">
+            <div className="flex flex-wrap items-baseline gap-3">
               <span
-                className="text-2xl font-bold tabular-nums"
+                className="text-2xl sm:text-3xl font-extrabold tabular-nums"
                 style={{ color: settings.primaryColor }}
               >
                 {currency}
@@ -98,16 +105,20 @@ export function ProductDetailModal({
                     {currency}
                     {product.price.toLocaleString('en-US')}
                   </span>
-                  <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-xs font-bold text-emerald-700 dark:text-emerald-300">
                     {discountPercent}% ছাড়
                   </span>
                 </>
               )}
             </div>
 
-            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
-              {product.description}
-            </p>
+            {product.description && (
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
+                  {product.description}
+                </p>
+              </div>
+            )}
 
             {/* Sizes */}
             {product.sizes.length > 0 && (

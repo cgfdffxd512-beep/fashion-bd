@@ -215,7 +215,7 @@ export const DEFAULT_SETTINGS: SiteSettings = {
   bkashNumber: '01700-000000',
   nagadNumber: '01800-000000',
   rocketNumber: '01900-000000',
-  whatsappNumber: '8801700000000',
+  whatsappNumber: '8801300622517',
   phoneNumber: '+880 1700-000000',
   contactEmail: 'cgfdffxd512@gmail.com',
   storeAddress: 'বাড়ি ২৪, রোড ৭, বনানী, ঢাকা-১২১৩',

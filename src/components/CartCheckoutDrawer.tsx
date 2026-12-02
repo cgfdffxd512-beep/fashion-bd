@@ -1,14 +1,20 @@
 import {
   CheckCircle2,
+  MessageCircle,
   Minus,
   Plus,
   ShoppingBag,
   Trash2,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatFirestoreUiError } from '../lib/firebase';
-import { placeCustomerOrder } from '../lib/storeService';
+import {
+  formatWhatsAppDigits,
+  notifyOrderViaWhatsApp,
+  placeCustomerOrder,
+  type WhatsAppNotifyResult,
+} from '../lib/storeService';
 import type {
   CartItem,
   DeliveryZone,
@@ -20,6 +26,7 @@ import { SmartImage } from './SmartImage';
 
 interface CartCheckoutDrawerProps {
   isOpen: boolean;
+  initialStep?: 'cart' | 'checkout';
   onClose: () => void;
   items: CartItem[];
   settings: SiteSettings;
@@ -31,8 +38,17 @@ interface CartCheckoutDrawerProps {
   onClearCart: () => void;
 }
 
+function getDefaultPaymentMethod(settings: SiteSettings): PaymentMethod {
+  if (settings.codEnabled) return 'cod';
+  if (settings.bkashNumber) return 'bkash';
+  if (settings.nagadNumber) return 'nagad';
+  if (settings.rocketNumber) return 'rocket';
+  return 'cod';
+}
+
 export function CartCheckoutDrawer({
   isOpen,
+  initialStep = 'cart',
   onClose,
   items,
   settings,
@@ -43,15 +59,15 @@ export function CartCheckoutDrawer({
   onRemoveItem,
   onClearCart,
 }: CartCheckoutDrawerProps) {
-  const [step, setStep] = useState<'cart' | 'checkout' | 'receipt'>('cart');
+  const [step, setStep] = useState<'cart' | 'checkout' | 'receipt'>(initialStep);
   const [customerName, setCustomerName] = useState(customerDefaultName);
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerEmail, setCustomerEmail] = useState(customerDefaultEmail);
   const [shippingAddress, setShippingAddress] = useState('');
   const [deliveryZone, setDeliveryZone] =
     useState<DeliveryZone>('inside_dhaka');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(
-    settings.codEnabled ? 'cod' : 'bkash'
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(() =>
+    getDefaultPaymentMethod(settings)
   );
   const [paymentSenderNumber, setPaymentSenderNumber] = useState('');
   const [paymentTrxId, setPaymentTrxId] = useState('');
@@ -62,6 +78,44 @@ export function CartCheckoutDrawer({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [completedOrder, setCompletedOrder] = useState<Order | null>(null);
+  const [waStatus, setWaStatus] = useState<WhatsAppNotifyResult | null>(null);
+
+  const submittingRef = useRef(false);
+  const attemptKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    if (isOpen && !completedOrder) {
+      setStep(items.length === 0 ? 'cart' : initialStep);
+      setSubmitError('');
+      if (!attemptKeyRef.current) {
+        attemptKeyRef.current = `${Date.now().toString(36)}-${Math.random()
+          .toString(36)
+          .slice(2, 7)}`;
+      }
+    }
+  }, [isOpen, initialStep, completedOrder, items.length]);
+
+  useEffect(() => {
+    if (customerDefaultName && !customerName) {
+      setCustomerName(customerDefaultName);
+    }
+    if (customerDefaultEmail && !customerEmail) {
+      setCustomerEmail(customerDefaultEmail);
+    }
+  }, [customerDefaultName, customerDefaultEmail, customerName, customerEmail]);
+
+  useEffect(() => {
+    const validCod = paymentMethod === 'cod' && settings.codEnabled;
+    const validBkash = paymentMethod === 'bkash' && Boolean(settings.bkashNumber);
+    const validNagad = paymentMethod === 'nagad' && Boolean(settings.nagadNumber);
+    const validRocket = paymentMethod === 'rocket' && Boolean(settings.rocketNumber);
+    if (!validCod && !validBkash && !validNagad && !validRocket) {
+      setPaymentMethod(getDefaultPaymentMethod(settings));
+    }
+  }, [
+    paymentMethod,
+    settings,
+  ]);
 
   if (!isOpen) return null;
 
@@ -96,7 +150,13 @@ export function CartCheckoutDrawer({
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || submitting) return;
     setSubmitError('');
+
+    if (items.length === 0) {
+      setSubmitError('আপনার শপিং ব্যাগে কোনো পণ্য নেই।');
+      return;
+    }
 
     if (!customerName.trim() || !customerPhone.trim() || !shippingAddress.trim()) {
       setSubmitError('অনুগ্রহ করে নাম, মোবাইল নম্বর এবং সম্পূর্ণ ঠিকানা লিখুন।');
@@ -116,37 +176,53 @@ export function CartCheckoutDrawer({
       return;
     }
 
+    if (!attemptKeyRef.current) {
+      attemptKeyRef.current = `${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 7)}`;
+    }
+
+    submittingRef.current = true;
     setSubmitting(true);
     try {
-      const created = await placeCustomerOrder({
-        customerUid,
-        customerName: customerName.trim(),
-        customerPhone: customerPhone.trim(),
-        customerEmail: customerEmail.trim(),
-        shippingAddress: shippingAddress.trim(),
-        deliveryZone,
-        paymentMethod,
-        paymentSenderNumber: paymentSenderNumber.trim(),
-        paymentTrxId: paymentTrxId.trim(),
-        items: items.map((i) => ({
-          productId: i.productId,
-          name: i.name,
-          sku: i.sku,
-          price: i.price,
-          quantity: i.quantity,
-          size: i.size,
-          color: i.color,
-          imageUrl: i.imageUrl,
-        })),
-        subtotal,
-        deliveryCharge,
-        discountAmount,
-        totalAmount,
-        customerNote: customerNote.trim(),
-      });
+      const created = await placeCustomerOrder(
+        {
+          customerUid,
+          customerName: customerName.trim(),
+          customerPhone: customerPhone.trim(),
+          customerEmail: customerEmail.trim(),
+          shippingAddress: shippingAddress.trim(),
+          deliveryZone,
+          paymentMethod,
+          paymentSenderNumber: paymentSenderNumber.trim(),
+          paymentTrxId: paymentTrxId.trim(),
+          items: items.map((i) => ({
+            productId: i.productId,
+            name: i.name,
+            sku: i.sku,
+            price: i.price,
+            quantity: i.quantity,
+            size: i.size,
+            color: i.color,
+            imageUrl: i.imageUrl,
+          })),
+          subtotal,
+          deliveryCharge,
+          discountAmount,
+          totalAmount,
+          customerNote: customerNote.trim(),
+        },
+        attemptKeyRef.current
+      );
+
       setCompletedOrder(created);
       onClearCart();
+      attemptKeyRef.current = '';
       setStep('receipt');
+
+      // Automatically trigger server-side WhatsApp Business Cloud API notification
+      const notifyResult = await notifyOrderViaWhatsApp(created, currency);
+      setWaStatus(notifyResult);
     } catch (err) {
       setSubmitError(
         formatFirestoreUiError(
@@ -155,6 +231,7 @@ export function CartCheckoutDrawer({
         )
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -163,9 +240,20 @@ export function CartCheckoutDrawer({
     if (step === 'receipt') {
       setStep('cart');
       setCompletedOrder(null);
+      setWaStatus(null);
+      attemptKeyRef.current = '';
     }
     onClose();
   };
+
+  const whatsappClean = formatWhatsAppDigits(settings.whatsappNumber);
+  const receiptWhatsappText = completedOrder
+    ? encodeURIComponent(
+        `নতুন অর্ডার (${completedOrder.orderNumber})\nনাম: ${completedOrder.customerName}\nফোন: ${completedOrder.customerPhone}\nঠিকানা: ${completedOrder.shippingAddress}\nপণ্য:\n${completedOrder.items
+          .map((i) => `- ${i.name} × ${i.quantity} (${currency}${i.price * i.quantity})`)
+          .join('\n')}\nমোট: ${currency}${completedOrder.totalAmount}`
+      )
+    : '';
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[2px]">
@@ -577,14 +665,34 @@ export function CartCheckoutDrawer({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleCloseDrawer}
-                className="w-full py-2.5 text-sm font-medium text-white rounded-lg"
-                style={{ backgroundColor: settings.primaryColor }}
-              >
-                কেনাকাটা চালিয়ে যান
-              </button>
+              <div className="space-y-2.5">
+                {waStatus?.delivered && (
+                  <p className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-lg px-3 py-2 text-center">
+                    অর্ডার নোটিফিকেশন স্বয়ংক্রিয়ভাবে দোকানের WhatsApp-এ পাঠানো হয়েছে।
+                  </p>
+                )}
+
+                {whatsappClean && (
+                  <a
+                    href={`https://wa.me/${whatsappClean}?text=${receiptWhatsappText}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-xs font-medium rounded-lg border border-emerald-600/30 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 transition-colors"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    প্রয়োজনে WhatsApp-এ অর্ডারের কপি পাঠান
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleCloseDrawer}
+                  className="w-full py-2.5 text-sm font-medium text-white rounded-lg"
+                  style={{ backgroundColor: settings.primaryColor }}
+                >
+                  কেনাকাটা চালিয়ে যান
+                </button>
+              </div>
             </div>
           )}
         </div>

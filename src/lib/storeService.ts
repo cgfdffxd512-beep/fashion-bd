@@ -82,6 +82,14 @@ async function getExistingCreatedAt(ref: DocumentReference): Promise<unknown> {
   return snap.exists() ? snap.data()?.createdAt || serverTimestamp() : serverTimestamp();
 }
 
+export function formatWhatsAppDigits(input: string): string {
+  const digits = (input || '').replace(/[^0-9]/g, '');
+  if (digits.length === 11 && digits.startsWith('01')) {
+    return `88${digits}`;
+  }
+  return digits;
+}
+
 export function slugifyId(input: string, prefix = 'item'): string {
   const cleaned = input
     .toLowerCase()
@@ -151,26 +159,37 @@ export function subscribeSiteSettings(
   onLiveSync?: () => void
 ): Unsubscribe {
   const ref = doc(db, 'settings', 'site');
+  const normalizeSettings = (s: SiteSettings): SiteSettings => ({
+    ...s,
+    whatsappNumber:
+      !s.whatsappNumber || s.whatsappNumber === '8801700000000'
+        ? DEFAULT_SETTINGS.whatsappNumber
+        : s.whatsappNumber,
+  });
+
   return onSnapshot(
     ref,
     (snap) => {
       if (!snap.metadata.fromCache) onLiveSync?.();
       if (snap.exists()) {
-        const merged = { ...DEFAULT_SETTINGS, ...(snap.data() as SiteSettings) };
+        const merged = normalizeSettings({
+          ...DEFAULT_SETTINGS,
+          ...(snap.data() as SiteSettings),
+        });
         writeCache('fbd_cache_settings', merged);
         onData(merged);
       } else {
-        onData(readCache('fbd_cache_settings', DEFAULT_SETTINGS));
+        onData(normalizeSettings(readCache('fbd_cache_settings', DEFAULT_SETTINGS)));
       }
     },
     (error) => {
       if (isQuotaExceededError(error)) {
         onQuotaExceeded?.();
-        onData(readCache('fbd_cache_settings', DEFAULT_SETTINGS));
+        onData(normalizeSettings(readCache('fbd_cache_settings', DEFAULT_SETTINGS)));
         return;
       }
       console.warn('Settings listener fallback:', error.message);
-      onData(readCache('fbd_cache_settings', DEFAULT_SETTINGS));
+      onData(normalizeSettings(readCache('fbd_cache_settings', DEFAULT_SETTINGS)));
     }
   );
 }
@@ -587,9 +606,14 @@ export async function removeCustomPage(id: string): Promise<void> {
 
 // --- Orders ---
 export async function placeCustomerOrder(
-  orderInput: Omit<Order, 'id' | 'orderNumber' | 'status' | 'adminNote' | 'createdAt' | 'updatedAt'>
+  orderInput: Omit<Order, 'id' | 'orderNumber' | 'status' | 'adminNote' | 'createdAt' | 'updatedAt'>,
+  idempotencyKey?: string
 ): Promise<Order> {
-  const id = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const safeIdSuffix =
+    idempotencyKey && /^[a-zA-Z0-9_-]{4,40}$/.test(idempotencyKey)
+      ? idempotencyKey
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = `ord-${safeIdSuffix}`;
   const orderNumber = `ORD-${String(Date.now()).slice(-6)}`;
   const ref = doc(db, 'orders', id);
   const payload = {
@@ -617,14 +641,68 @@ export async function placeCustomerOrder(
 
   try {
     await setDoc(ref, payload);
-    return {
+    const created: Order = {
       ...payload,
       id,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
+    const cachedOrders = readCache<Order[]>('fbd_cache_admin_orders', []);
+    if (!cachedOrders.some((o) => o.id === id)) {
+      writeCache('fbd_cache_admin_orders', [created, ...cachedOrders]);
+    }
+    return created;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `orders/${id}`);
+  }
+}
+
+export interface WhatsAppNotifyResult {
+  ok: boolean;
+  delivered: boolean;
+  configured: boolean;
+  message?: string;
+}
+
+export async function notifyOrderViaWhatsApp(
+  order: Order,
+  currencySymbol = '৳'
+): Promise<WhatsAppNotifyResult> {
+  try {
+    const resp = await fetch('/api/orders/notify-whatsapp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        customerName: order.customerName,
+        customerPhone: order.customerPhone,
+        shippingAddress: order.shippingAddress,
+        deliveryZone: order.deliveryZone,
+        paymentMethod: order.paymentMethod,
+        paymentSenderNumber: order.paymentSenderNumber,
+        paymentTrxId: order.paymentTrxId,
+        items: order.items.map((item) => ({
+          name: item.name,
+          quantity: item.quantity,
+          price: item.price,
+          size: item.size,
+          color: item.color,
+        })),
+        subtotal: order.subtotal,
+        deliveryCharge: order.deliveryCharge,
+        discountAmount: order.discountAmount,
+        totalAmount: order.totalAmount,
+        currencySymbol,
+        customerNote: order.customerNote,
+      }),
+    });
+    if (!resp.ok) {
+      return { ok: false, delivered: false, configured: false };
+    }
+    return (await resp.json()) as WhatsAppNotifyResult;
+  } catch {
+    return { ok: false, delivered: false, configured: false };
   }
 }
 
@@ -632,14 +710,16 @@ export function subscribeAllOrdersAdmin(
   onData: (orders: Order[]) => void,
   onQuotaExceeded?: QuotaCallback
 ): Unsubscribe {
-  const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'));
+  const q = query(collection(db, 'orders'));
   return onSnapshot(
     q,
     (snap) => {
-      const list = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<Order, 'id'>),
-      }));
+      const list = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<Order, 'id'>),
+        }))
+        .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt));
       writeCache('fbd_cache_admin_orders', list);
       onData(list);
     },
@@ -659,17 +739,14 @@ export function subscribeMyOrders(
   onData: (orders: Order[]) => void,
   onQuotaExceeded?: QuotaCallback
 ): Unsubscribe {
-  const q = query(
-    collection(db, 'orders'),
-    where('customerUid', '==', uid),
-    orderBy('createdAt', 'desc')
-  );
+  const q = query(collection(db, 'orders'), where('customerUid', '==', uid));
   return onSnapshot(
     q,
     (snap) => {
-      onData(
-        snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }))
-      );
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }))
+        .sort((a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt));
+      onData(list);
     },
     (error) => {
       if (isQuotaExceededError(error)) {

@@ -84,6 +84,9 @@ function StoreApp() {
     }
   });
   const [cartOpen, setCartOpen] = useState(false);
+  const [cartInitialStep, setCartInitialStep] = useState<'cart' | 'checkout'>(
+    'cart'
+  );
 
   const [quotaExceeded, setQuotaExceeded] = useState(false);
   const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
@@ -290,6 +293,7 @@ function StoreApp() {
     });
 
     if (openCart) {
+      setCartInitialStep('checkout');
       setCartOpen(true);
     }
   };
@@ -494,7 +498,14 @@ function StoreApp() {
         isAdmin={isAdmin}
         myOrders={myOrders}
         onAddToCart={handleAddToCart}
-        onOpenCart={() => setCartOpen(true)}
+        onOpenCart={() => {
+          setCartInitialStep('cart');
+          setCartOpen(true);
+        }}
+        onOpenCheckout={() => {
+          setCartInitialStep(cart.length > 0 ? 'checkout' : 'cart');
+          setCartOpen(true);
+        }}
         onOpenAdmin={() => setViewMode('admin')}
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
@@ -502,6 +513,7 @@ function StoreApp() {
 
       <CartCheckoutDrawer
         isOpen={cartOpen}
+        initialStep={cartInitialStep}
         onClose={() => setCartOpen(false)}
         items={cart}
         settings={settings}

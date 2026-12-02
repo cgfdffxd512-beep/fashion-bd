@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { formatWhatsAppDigits } from '../lib/storeService';
 import type {
   CartItem,
   Category,
@@ -48,6 +49,7 @@ interface StorefrontProps {
     openCart: boolean
   ) => void;
   onOpenCart: () => void;
+  onOpenCheckout?: () => void;
   onOpenAdmin: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -111,6 +113,7 @@ export function Storefront({
   myOrders,
   onAddToCart,
   onOpenCart,
+  onOpenCheckout,
   onOpenAdmin,
   onSignIn,
   onSignOut,
@@ -120,6 +123,7 @@ export function Storefront({
   const [searchQuery, setSearchQuery] = useState('');
   const [activePageSlug, setActivePageSlug] = useState<string | null>(null);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [addedProductId, setAddedProductId] = useState<string | null>(null);
   const [announcementDismissed, setAnnouncementDismissed] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [ordersModalOpen, setOrdersModalOpen] = useState(false);
@@ -265,7 +269,7 @@ export function Storefront({
       ? { fontFamily: "'Cormorant Garamond', 'Hind Siliguri', serif" }
       : undefined;
 
-  const whatsappClean = settings.whatsappNumber.replace(/[^0-9]/g, '');
+  const whatsappClean = formatWhatsAppDigits(settings.whatsappNumber);
 
   const handleCopyCode = () => {
     if (!settings.offerDiscountCode) return;
@@ -280,6 +284,124 @@ export function Storefront({
     .join('')
     .slice(0, 2)
     .toUpperCase();
+
+  const handleQuickAdd = (product: Product, openCheckout: boolean) => {
+    if (product.stock <= 0) return;
+    onAddToCart(
+      product,
+      1,
+      product.sizes[0] || '',
+      product.colors[0] || '',
+      openCheckout
+    );
+    if (!openCheckout) {
+      setAddedProductId(product.id);
+      setTimeout(() => {
+        setAddedProductId((curr) => (curr === product.id ? null : curr));
+      }, 1500);
+    }
+  };
+
+  const renderProductCard = (product: Product, pIdx: number) => {
+    const swatch = CARD_SWATCH_TINTS[pIdx % CARD_SWATCH_TINTS.length];
+    const hasDiscount =
+      product.discountPrice > 0 && product.discountPrice < product.price;
+    const effectivePrice = hasDiscount ? product.discountPrice : product.price;
+    const discountPercent = hasDiscount
+      ? Math.round(((product.price - product.discountPrice) / product.price) * 100)
+      : 0;
+    const outOfStock = product.stock <= 0;
+    const justAdded = addedProductId === product.id;
+
+    return (
+      <article
+        key={product.id}
+        className={`group border ${cardSurfaceClass} rounded-2xl p-2.5 sm:p-3 flex flex-col justify-between shadow-sm hover:shadow-md transition-all`}
+      >
+        <button
+          type="button"
+          onClick={() => setSelectedProduct(product)}
+          className="text-left w-full block focus:outline-none"
+        >
+          {/* Slightly smaller compact image container so product details stand out */}
+          <div
+            className={`relative h-28 sm:h-36 w-full rounded-xl overflow-hidden ${swatch} flex items-center justify-center`}
+          >
+            <SmartImage
+              src={product.imageUrl}
+              alt={product.name}
+              fallbackLabel={product.name}
+              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+            />
+            <span className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-100 text-[10px] font-semibold tabular-nums shadow-xs">
+              {outOfStock ? 'স্টক নেই' : `স্টক: ${product.stock}`}
+            </span>
+            {hasDiscount && discountPercent > 0 && (
+              <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-bold tabular-nums shadow-xs">
+                -{discountPercent}%
+              </span>
+            )}
+          </div>
+
+          <div className="mt-2.5 space-y-1.5 px-0.5">
+            <h3 className="text-xs sm:text-sm font-bold leading-snug text-slate-900 dark:text-slate-100 line-clamp-2">
+              {product.name}
+            </h3>
+
+            <div className="flex flex-wrap items-baseline gap-1.5 tabular-nums">
+              <span
+                className="text-sm sm:text-base font-extrabold"
+                style={{ color: settings.primaryColor }}
+              >
+                {currency}
+                {effectivePrice.toLocaleString('en-US')}
+              </span>
+              {hasDiscount && (
+                <span className="text-[11px] sm:text-xs text-slate-400 line-through">
+                  {currency}
+                  {product.price.toLocaleString('en-US')}
+                </span>
+              )}
+            </div>
+
+            {product.description && (
+              <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-2">
+                {product.description}
+              </p>
+            )}
+
+            {(product.sizes.length > 0 || product.colors.length > 0) && (
+              <div className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {product.sizes.length > 0 && `সাইজ: ${product.sizes.join(', ')}`}
+                {product.sizes.length > 0 && product.colors.length > 0 && ' · '}
+                {product.colors.length > 0 && `রং: ${product.colors.join(', ')}`}
+              </div>
+            )}
+          </div>
+        </button>
+
+        <div className="mt-3 grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            disabled={outOfStock}
+            onClick={() => handleQuickAdd(product, false)}
+            className="py-1.5 px-1.5 text-[11px] font-semibold rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-45 truncate"
+          >
+            {outOfStock ? 'স্টক নেই' : justAdded ? 'যোগ হয়েছে ✓' : 'ব্যাগে রাখুন'}
+          </button>
+          <button
+            type="button"
+            disabled={outOfStock}
+            onClick={() => handleQuickAdd(product, true)}
+            className="py-1.5 px-1.5 text-[11px] font-semibold rounded-xl text-white transition-opacity hover:opacity-90 disabled:opacity-45 truncate"
+            style={{ backgroundColor: settings.primaryColor }}
+          >
+            এখনই অর্ডার
+          </button>
+        </div>
+      </article>
+    );
+  };
 
   return (
     <div className={`min-h-screen flex flex-col pb-36 md:pb-24 ${surfaceBgClass}`}>
@@ -402,7 +524,7 @@ export function Storefront({
 
             <button
               type="button"
-              onClick={onOpenCart}
+              onClick={onOpenCheckout || onOpenCart}
               className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-amber-300 hover:bg-amber-200 text-slate-900 text-xs font-bold shadow-sm transition-colors whitespace-nowrap"
             >
               <span>অর্ডার চেকআউট</span>
@@ -739,85 +861,11 @@ export function Storefront({
                         </button>
                       </div>
                     ) : (
-                      /* 4-Column Product Grid on Mobile & Desktop */
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
-                        {catProducts.map((product, pIdx) => {
-                          const swatch =
-                            CARD_SWATCH_TINTS[pIdx % CARD_SWATCH_TINTS.length];
-                          const hasDiscount =
-                            product.discountPrice > 0 &&
-                            product.discountPrice < product.price;
-                          const effectivePrice = hasDiscount
-                            ? product.discountPrice
-                            : product.price;
-                          const outOfStock = product.stock <= 0;
-
-                          return (
-                            <article
-                              key={product.id}
-                              className={`group border ${cardSurfaceClass} rounded-2xl p-2 sm:p-3 flex flex-col justify-between shadow-sm hover:shadow-md transition-all`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => setSelectedProduct(product)}
-                                className="text-left w-full block"
-                              >
-                                <div
-                                  className={`relative aspect-square rounded-xl overflow-hidden ${swatch}`}
-                                >
-                                  <SmartImage
-                                    src={product.imageUrl}
-                                    alt={product.name}
-                                    fallbackLabel={product.name}
-                                    className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
-                                  />
-                                  <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-white/90 dark:bg-slate-900/90 text-slate-800 dark:text-slate-100 text-[10px] font-semibold tabular-nums shadow-xs">
-                                    {outOfStock ? '০' : product.stock}
-                                  </span>
-                                </div>
-
-                                <div className="mt-2.5 text-center space-y-1 px-0.5">
-                                  <h3 className="text-xs sm:text-sm font-bold leading-snug line-clamp-2">
-                                    {product.name}
-                                  </h3>
-                                  <div className="flex items-center justify-center gap-1.5 text-xs tabular-nums">
-                                    <span
-                                      className="font-bold"
-                                      style={{ color: settings.primaryColor }}
-                                    >
-                                      {currency}
-                                      {effectivePrice.toLocaleString('en-US')}
-                                    </span>
-                                    {hasDiscount && (
-                                      <span className="text-[11px] text-slate-400 line-through">
-                                        {currency}
-                                        {product.price.toLocaleString('en-US')}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={outOfStock}
-                                onClick={() =>
-                                  onAddToCart(
-                                    product,
-                                    1,
-                                    product.sizes[0] || '',
-                                    product.colors[0] || '',
-                                    false
-                                  )
-                                }
-                                className="mt-2.5 w-full py-1.5 px-2 text-[11px] sm:text-xs font-semibold rounded-xl text-white transition-opacity hover:opacity-90 disabled:opacity-45"
-                                style={{ backgroundColor: settings.primaryColor }}
-                              >
-                                {outOfStock ? 'স্টক নেই' : 'ব্যাগে যোগ করুন'}
-                              </button>
-                            </article>
-                          );
-                        })}
+                      /* Responsive 2-col Mobile, 4-col Desktop Product Grid */
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
+                        {catProducts.map((product, pIdx) =>
+                          renderProductCard(product, pIdx)
+                        )}
                       </div>
                     )}
                   </section>
@@ -836,82 +884,10 @@ export function Storefront({
                       </h2>
                       <Sparkles className="w-4 h-4 text-amber-500 shrink-0" />
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
-                      {productsByCategory.uncategorized.map((product, pIdx) => {
-                        const swatch =
-                          CARD_SWATCH_TINTS[pIdx % CARD_SWATCH_TINTS.length];
-                        const hasDiscount =
-                          product.discountPrice > 0 &&
-                          product.discountPrice < product.price;
-                        const effectivePrice = hasDiscount
-                          ? product.discountPrice
-                          : product.price;
-                        const outOfStock = product.stock <= 0;
-
-                        return (
-                          <article
-                            key={product.id}
-                            className={`group border ${cardSurfaceClass} rounded-2xl p-2 sm:p-3 flex flex-col justify-between shadow-sm hover:shadow-md transition-all`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => setSelectedProduct(product)}
-                              className="text-left w-full block"
-                            >
-                              <div
-                                className={`relative aspect-square rounded-xl overflow-hidden ${swatch}`}
-                              >
-                                <SmartImage
-                                  src={product.imageUrl}
-                                  alt={product.name}
-                                  fallbackLabel={product.name}
-                                  className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
-                                />
-                                <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-white/90 dark:bg-slate-900/90 text-slate-800 dark:text-slate-100 text-[10px] font-semibold tabular-nums shadow-xs">
-                                  {outOfStock ? '০' : product.stock}
-                                </span>
-                              </div>
-                              <div className="mt-2.5 text-center space-y-1 px-0.5">
-                                <h3 className="text-xs sm:text-sm font-bold leading-snug line-clamp-2">
-                                  {product.name}
-                                </h3>
-                                <div className="flex items-center justify-center gap-1.5 text-xs tabular-nums">
-                                  <span
-                                    className="font-bold"
-                                    style={{ color: settings.primaryColor }}
-                                  >
-                                    {currency}
-                                    {effectivePrice.toLocaleString('en-US')}
-                                  </span>
-                                  {hasDiscount && (
-                                    <span className="text-[11px] text-slate-400 line-through">
-                                      {currency}
-                                      {product.price.toLocaleString('en-US')}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={outOfStock}
-                              onClick={() =>
-                                onAddToCart(
-                                  product,
-                                  1,
-                                  product.sizes[0] || '',
-                                  product.colors[0] || '',
-                                  false
-                                )
-                              }
-                              className="mt-2.5 w-full py-1.5 px-2 text-[11px] sm:text-xs font-semibold rounded-xl text-white transition-opacity hover:opacity-90 disabled:opacity-45"
-                              style={{ backgroundColor: settings.primaryColor }}
-                            >
-                              {outOfStock ? 'স্টক নেই' : 'ব্যাগে যোগ করুন'}
-                            </button>
-                          </article>
-                        );
-                      })}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
+                      {productsByCategory.uncategorized.map((product, pIdx) =>
+                        renderProductCard(product, pIdx)
+                      )}
                     </div>
                   </section>
                 )}
@@ -1182,6 +1158,7 @@ export function Storefront({
       {/* Product Detail Modal */}
       {selectedProduct && (
         <ProductDetailModal
+          key={selectedProduct.id}
           product={selectedProduct}
           settings={settings}
           onClose={() => setSelectedProduct(null)}

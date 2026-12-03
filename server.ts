@@ -11,7 +11,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const OWNER_EMAIL = 'cgfdffxd512@gmail.com';
 const CACHE_DIR = path.resolve(process.cwd(), '.cache');
 const SNAPSHOT_FILE = path.join(CACHE_DIR, 'storefront-snapshot.json');
-const BOOTSTRAP_TTL_MS = 15 * 60 * 1000;
+const BOOTSTRAP_TTL_MS = 6 * 60 * 60 * 1000;
 const QUOTA_COOLDOWN_MS = 60 * 1000;
 
 interface RawBodyRequest extends Request {

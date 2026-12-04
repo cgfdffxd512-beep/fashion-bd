@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 
@@ -319,34 +320,114 @@ async function fetchFirestoreCollection(
   fbCfg: FirebasePublicConfig,
   collectionName: string
 ): Promise<Array<Record<string, unknown>>> {
-  const items: Array<Record<string, unknown>> = [];
-  let pageToken = '';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    fbCfg.projectId
+  )}/databases/${encodeURIComponent(
+    fbCfg.firestoreDatabaseId
+  )}/documents:runQuery?key=${encodeURIComponent(fbCfg.apiKey)}`;
 
-  do {
-    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      fbCfg.projectId
-    )}/databases/${encodeURIComponent(
-      fbCfg.firestoreDatabaseId
-    )}/documents/${encodeURIComponent(collectionName)}?pageSize=300${tokenParam}&key=${encodeURIComponent(
-      fbCfg.apiKey
-    )}`;
-    const resp = await fetch(url, { signal: AbortSignal.timeout(7000) });
-    if (!resp.ok) {
-      throw await parseFirestoreError(resp);
-    }
-    const json = (await resp.json()) as {
-      documents?: Array<{ name: string; fields?: Record<string, FirestoreValue> }>;
-      nextPageToken?: string;
-    };
-    for (const d of json.documents || []) {
-      const id = d.name.split('/').pop() || '';
-      items.push({ id, ...decodeFirestoreFields(d.fields) });
-    }
-    pageToken = json.nextPageToken || '';
-  } while (pageToken);
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: collectionName }],
+      },
+    }),
+    signal: AbortSignal.timeout(30000),
+  });
+
+  if (!resp.ok) {
+    throw await parseFirestoreError(resp);
+  }
+
+  const rows = (await resp.json()) as Array<{
+    document?: { name: string; fields?: Record<string, FirestoreValue> };
+  }>;
+
+  const items: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    if (!row.document) continue;
+    const id = row.document.name.split('/').pop() || '';
+    items.push({ id, ...decodeFirestoreFields(row.document.fields) });
+  }
 
   return items;
+}
+
+function shortHash(val: string): string {
+  return crypto.createHash('sha1').update(val).digest('hex').slice(0, 8);
+}
+
+const SETTINGS_IMAGE_FIELDS = [
+  'logoUrl',
+  'profileImageUrl',
+  'heroImageUrl',
+  'offerImageUrl',
+  'ogImageUrl',
+] as const;
+
+function toPublicBootstrapPayload(snapshot: StorefrontCacheSnapshot): {
+  settings: Record<string, unknown> | null;
+  categories: Array<Record<string, unknown>>;
+  products: Array<Record<string, unknown>>;
+  pages: Array<Record<string, unknown>>;
+} {
+  let settings: Record<string, unknown> | null = null;
+  if (snapshot.settings) {
+    settings = { ...snapshot.settings };
+    for (const field of SETTINGS_IMAGE_FIELDS) {
+      const val = settings[field];
+      if (typeof val === 'string' && val.startsWith('data:image/')) {
+        settings[field] = `/api/media/settings/${encodeURIComponent(field)}?v=${shortHash(val)}`;
+      }
+    }
+  }
+
+  const categories = snapshot.categories.map((cat) => {
+    const id = typeof cat.id === 'string' ? cat.id : '';
+    const img = cat.imageUrl;
+    if (id && typeof img === 'string' && img.startsWith('data:image/')) {
+      return {
+        ...cat,
+        imageUrl: `/api/media/categories/${encodeURIComponent(id)}?v=${shortHash(img)}`,
+      };
+    }
+    return cat;
+  });
+
+  const products = snapshot.products.map((prod) => {
+    const id = typeof prod.id === 'string' ? prod.id : '';
+    const img = prod.imageUrl;
+    if (id && typeof img === 'string' && img.startsWith('data:image/')) {
+      return {
+        ...prod,
+        imageUrl: `/api/media/products/${encodeURIComponent(id)}?v=${shortHash(img)}`,
+      };
+    }
+    return prod;
+  });
+
+  return {
+    settings,
+    categories,
+    products,
+    pages: snapshot.pages,
+  };
+}
+
+function sendCompactJson(req: Request, res: Response, payload: unknown): void {
+  const jsonStr = JSON.stringify(payload);
+  const acceptEncoding = req.header('accept-encoding') || '';
+  if (acceptEncoding.includes('gzip') && jsonStr.length > 2048) {
+    const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf-8'));
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.send(gz);
+    return;
+  }
+  res.json(payload);
 }
 
 async function fetchCatalogFromFirestoreRest(): Promise<StorefrontCacheSnapshot | null> {
@@ -441,7 +522,7 @@ async function startServer() {
 
   app.use(
     express.json({
-      limit: '8mb',
+      limit: '64mb',
       verify: (req, _res, buf) => {
         (req as RawBodyRequest).rawBody = buf;
       },
@@ -449,7 +530,9 @@ async function startServer() {
   );
 
   app.use('/api', (req: Request, res: Response, next) => {
-    res.setHeader('Cache-Control', 'no-store');
+    if (!req.path.startsWith('/media/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -458,6 +541,65 @@ async function startServer() {
       return;
     }
     next();
+  });
+
+  // Binary image cache endpoint for public catalog thumbnails & site assets
+  app.get('/api/media/:kind/:id', async (req: Request, res: Response) => {
+    const kind = req.params.kind;
+    const id = req.params.id;
+    if (!['products', 'categories', 'settings'].includes(kind) || !id) {
+      res.status(404).end();
+      return;
+    }
+
+    let snapshot = readDiskSnapshot();
+    if (!snapshot) {
+      try {
+        snapshot = await fetchCatalogFromFirestoreRest();
+      } catch {
+        snapshot = null;
+      }
+    }
+
+    if (!snapshot) {
+      res.status(404).end();
+      return;
+    }
+
+    let rawDataUrl = '';
+    if (kind === 'settings') {
+      if ((SETTINGS_IMAGE_FIELDS as readonly string[]).includes(id)) {
+        const val = snapshot.settings?.[id];
+        if (typeof val === 'string') rawDataUrl = val;
+      }
+    } else if (kind === 'categories') {
+      const cat = snapshot.categories.find((c) => c.id === id);
+      if (cat && typeof cat.imageUrl === 'string') rawDataUrl = cat.imageUrl;
+    } else if (kind === 'products') {
+      const prod = snapshot.products.find((p) => p.id === id);
+      if (prod && typeof prod.imageUrl === 'string') rawDataUrl = prod.imageUrl;
+    }
+
+    const match = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+    if (!match) {
+      res.status(404).end();
+      return;
+    }
+
+    const mime = match[1];
+    const buf = Buffer.from(match[2], 'base64');
+    const etag = `"${shortHash(rawDataUrl)}"`;
+
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('ETag', etag);
+
+    if (req.header('if-none-match') === etag) {
+      res.status(304).end();
+      return;
+    }
+
+    res.send(buf);
   });
 
   // Public Storefront Bootstrap (fast cached live catalog for fresh/incognito sessions)
@@ -471,27 +613,21 @@ async function startServer() {
       Date.now() - existing.updatedAt < BOOTSTRAP_TTL_MS &&
       (existing.products.length > 0 || existing.settings)
     ) {
-      res.json({
+      sendCompactJson(req, res, {
         ok: true,
         source: 'server-cache',
-        settings: existing.settings,
-        categories: existing.categories,
-        products: existing.products,
-        pages: existing.pages,
+        ...toPublicBootstrapPayload(existing),
       });
       return;
     }
 
     if (!force && lastQuotaErrorAt > 0 && Date.now() - lastQuotaErrorAt < QUOTA_COOLDOWN_MS) {
       if (existing && (existing.products.length > 0 || existing.settings)) {
-        res.json({
+        sendCompactJson(req, res, {
           ok: true,
           source: 'server-cache-fallback',
           quotaLimited: true,
-          settings: existing.settings,
-          categories: existing.categories,
-          products: existing.products,
-          pages: existing.pages,
+          ...toPublicBootstrapPayload(existing),
         });
         return;
       }
@@ -515,24 +651,18 @@ async function startServer() {
     try {
       const fresh = await fetchCatalogFromFirestoreRest();
       if (fresh && (fresh.products.length > 0 || fresh.settings)) {
-        res.json({
+        sendCompactJson(req, res, {
           ok: true,
           source: 'firestore',
-          settings: fresh.settings,
-          categories: fresh.categories,
-          products: fresh.products,
-          pages: fresh.pages,
+          ...toPublicBootstrapPayload(fresh),
         });
         return;
       }
       if (fresh) {
-        res.json({
+        sendCompactJson(req, res, {
           ok: true,
           source: 'firestore',
-          settings: null,
-          categories: fresh.categories,
-          products: fresh.products,
-          pages: fresh.pages,
+          ...toPublicBootstrapPayload(fresh),
         });
         return;
       }
@@ -554,14 +684,11 @@ async function startServer() {
     }
 
     if (existing && (existing.products.length > 0 || existing.settings)) {
-      res.json({
+      sendCompactJson(req, res, {
         ok: true,
         source: 'server-cache-fallback',
         quotaLimited: isQuotaErr,
-        settings: existing.settings,
-        categories: existing.categories,
-        products: existing.products,
-        pages: existing.pages,
+        ...toPublicBootstrapPayload(existing),
       });
       return;
     }
@@ -613,6 +740,20 @@ async function startServer() {
     const pages = Array.isArray(body?.pages)
       ? (body.pages as Array<Record<string, unknown>>)
       : [];
+
+    const hasMediaProxyUrls = products.some(
+      (p) => typeof p.imageUrl === 'string' && p.imageUrl.startsWith('/api/media/')
+    );
+    if (hasMediaProxyUrls) {
+      try {
+        const fresh = await fetchCatalogFromFirestoreRest();
+        res.json({ ok: Boolean(fresh), count: fresh?.products.length || 0 });
+        return;
+      } catch {
+        res.json({ ok: true, count: readDiskSnapshot()?.products.length || 0 });
+        return;
+      }
+    }
 
     if (!settings && products.length === 0) {
       res.status(400).json({ ok: false, error: 'Empty snapshot payload' });

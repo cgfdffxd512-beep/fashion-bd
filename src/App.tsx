@@ -1,6 +1,6 @@
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ArrowLeft, LogIn, ShieldAlert } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -295,7 +295,7 @@ function StoreApp() {
     // Safety timeout so fresh incognito sessions never stay on a spinner indefinitely
     const readyTimer = setTimeout(() => {
       if (active) setCatalogReady(true);
-    }, 4500);
+    }, 15000);
 
     return () => {
       active = false;
@@ -396,12 +396,22 @@ function StoreApp() {
     return undefined;
   }, [authReady, user, isAdmin, isPrimaryOwner, viewMode]);
 
-  // Keep server-side public catalog snapshot warmed whenever an admin has live data
+  const didWarmServerCacheRef = useRef(false);
+
+  // Keep server-side public catalog snapshot warmed once when admin has raw live data
   useEffect(() => {
-    if (isAdmin && user && products.length > 0) {
+    if (
+      !didWarmServerCacheRef.current &&
+      isAdmin &&
+      user &&
+      liveProductCount !== null &&
+      products.length > 0 &&
+      !products.some((p) => p.imageUrl?.startsWith('/api/media/'))
+    ) {
+      didWarmServerCacheRef.current = true;
       void syncServerCatalogCache({ settings, categories, products, pages });
     }
-  }, [isAdmin, user, settings, categories, products, pages]);
+  }, [isAdmin, user, liveProductCount, settings, categories, products, pages]);
 
   // Persist Cart Locally
   useEffect(() => {

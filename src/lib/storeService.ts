@@ -40,7 +40,7 @@ import {
 
 type QuotaCallback = () => void;
 
-const CACHE_VERSION = '2';
+const CACHE_VERSION = '3';
 
 function ensureCleanCacheVersion(): void {
   try {
@@ -562,11 +562,35 @@ export async function ensureSeededStoreData(): Promise<void> {
 export async function saveSiteSettings(settings: SiteSettings): Promise<void> {
   const ref = doc(db, 'settings', 'site');
   try {
+    let existingSettingsData: Record<string, unknown> | null = null;
+    const needsLookup = [
+      settings.logoUrl,
+      settings.profileImageUrl,
+      settings.heroImageUrl,
+      settings.offerImageUrl,
+      settings.ogImageUrl,
+    ].some((u) => typeof u === 'string' && u.startsWith('/api/media/'));
+
+    if (needsLookup) {
+      const snap = await getDoc(ref).catch(() => null);
+      if (snap && snap.exists()) {
+        existingSettingsData = snap.data() as Record<string, unknown>;
+      }
+    }
+
+    const pickSafeImg = (field: string, val: string): string => {
+      if (val.startsWith('/api/media/') && existingSettingsData) {
+        const raw = existingSettingsData[field];
+        if (typeof raw === 'string') return raw.slice(0, 350000);
+      }
+      return val.slice(0, 350000);
+    };
+
     const payload = {
       siteName: settings.siteName.trim().slice(0, 80) || 'Fashion BD',
       tagline: settings.tagline.trim().slice(0, 160),
-      logoUrl: settings.logoUrl.slice(0, 350000),
-      profileImageUrl: settings.profileImageUrl.slice(0, 350000),
+      logoUrl: pickSafeImg('logoUrl', settings.logoUrl),
+      profileImageUrl: pickSafeImg('profileImageUrl', settings.profileImageUrl),
       ownerName: settings.ownerName.trim().slice(0, 80),
       themeMode: settings.themeMode,
       primaryColor: /^#[0-9a-fA-F]{6}$/.test(settings.primaryColor)
@@ -584,13 +608,13 @@ export async function saveSiteSettings(settings: SiteSettings): Promise<void> {
       heroTitle: settings.heroTitle.trim().slice(0, 140) || 'স্বাগতম',
       heroSubtitle: settings.heroSubtitle.trim().slice(0, 320),
       heroCtaText: settings.heroCtaText.trim().slice(0, 40) || 'কালেকশন দেখুন',
-      heroImageUrl: settings.heroImageUrl.slice(0, 350000),
+      heroImageUrl: pickSafeImg('heroImageUrl', settings.heroImageUrl),
       offerEnabled: Boolean(settings.offerEnabled),
       offerTitle: settings.offerTitle.trim().slice(0, 120),
       offerSubtitle: settings.offerSubtitle.trim().slice(0, 300),
       offerBadgeText: settings.offerBadgeText.trim().slice(0, 40),
       offerDiscountCode: settings.offerDiscountCode.trim().toUpperCase().slice(0, 30),
-      offerImageUrl: settings.offerImageUrl.slice(0, 350000),
+      offerImageUrl: pickSafeImg('offerImageUrl', settings.offerImageUrl),
       bkashNumber: settings.bkashNumber.trim().slice(0, 30),
       nagadNumber: settings.nagadNumber.trim().slice(0, 30),
       rocketNumber: settings.rocketNumber.trim().slice(0, 30),
@@ -611,7 +635,7 @@ export async function saveSiteSettings(settings: SiteSettings): Promise<void> {
       seoTitle: settings.seoTitle.trim().slice(0, 100),
       seoDescription: settings.seoDescription.trim().slice(0, 260),
       seoKeywords: settings.seoKeywords.trim().slice(0, 260),
-      ogImageUrl: settings.ogImageUrl.slice(0, 350000),
+      ogImageUrl: pickSafeImg('ogImageUrl', settings.ogImageUrl),
       footerAbout: settings.footerAbout.trim().slice(0, 300),
       footerCopyright: settings.footerCopyright.trim().slice(0, 120),
       updatedAt: serverTimestamp(),
@@ -642,11 +666,17 @@ export async function saveCategory(
       .slice(0, 60) || id;
 
   try {
+    let safeCatImg = category.imageUrl;
+    if (existingId && safeCatImg.startsWith('/api/media/')) {
+      const existingSnap = await getDoc(ref).catch(() => null);
+      const rawImg = existingSnap?.exists() ? existingSnap.data()?.imageUrl : undefined;
+      if (typeof rawImg === 'string') safeCatImg = rawImg;
+    }
     const cleanData = {
       name: category.name.trim().slice(0, 60),
       slug: safeSlug,
       description: category.description.trim().slice(0, 200),
-      imageUrl: category.imageUrl.slice(0, 350000),
+      imageUrl: safeCatImg.slice(0, 350000),
       sortOrder: Math.max(0, Number(category.sortOrder) || 0),
       isActive: Boolean(category.isActive),
     };
@@ -696,6 +726,12 @@ export async function saveProduct(
   const discountPrice = rawDiscount > price ? price : rawDiscount;
 
   try {
+    let safeProdImg = product.imageUrl;
+    if (existingId && safeProdImg.startsWith('/api/media/')) {
+      const existingSnap = await getDoc(ref).catch(() => null);
+      const rawImg = existingSnap?.exists() ? existingSnap.data()?.imageUrl : undefined;
+      if (typeof rawImg === 'string') safeProdImg = rawImg;
+    }
     const cleanData = {
       name: product.name.trim().slice(0, 120),
       sku: product.sku.trim().slice(0, 40),
@@ -707,7 +743,7 @@ export async function saveProduct(
       stock: Math.max(0, Math.round(Number(product.stock) || 0)),
       sizes: product.sizes.slice(0, 12).map((s) => s.trim()).filter(Boolean),
       colors: product.colors.slice(0, 12).map((c) => c.trim()).filter(Boolean),
-      imageUrl: product.imageUrl.slice(0, 350000),
+      imageUrl: safeProdImg.slice(0, 350000),
       featured: Boolean(product.featured),
       isActive: Boolean(product.isActive),
     };

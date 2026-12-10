@@ -20,8 +20,8 @@
     />
     <link
       rel="icon"
-      type="image/jpeg"
-      href="/src/assets/images/store_logo_emblem_1794973603345.jpg"
+      type="image/webp"
+      href="/api/media/settings/logoUrl"
     />
 
     <!-- Open Graph / Facebook / Messenger -->
@@ -39,7 +39,7 @@
     />
     <meta
       property="og:image"
-      content="https://ais-pre-zpxvpxlo6aoctkipuzbf5e-812877704657.asia-northeast1.run.app/src/assets/images/store_logo_emblem_1794973603345.jpg"
+      content="https://ais-pre-zpxvpxlo6aoctkipuzbf5e-812877704657.asia-northeast1.run.app/api/media/settings/ogImageUrl"
     />
     <meta property="og:image:alt" content="Fashion BD Logo" />
 
@@ -52,22 +52,45 @@
     />
     <meta
       name="twitter:image"
-      content="https://ais-pre-zpxvpxlo6aoctkipuzbf5e-812877704657.asia-northeast1.run.app/src/assets/images/store_logo_emblem_1794973603345.jpg"
+      content="https://ais-pre-zpxvpxlo6aoctkipuzbf5e-812877704657.asia-northeast1.run.app/api/media/settings/ogImageUrl"
     />
+
+    <!-- Early parallel catalog fetch before JS bundle finishes parsing -->
+    <script>
+      try {
+        if (!localStorage.getItem('fbd_cache_products') || localStorage.getItem('fbd_cache_version') !== '3') {
+          window.__FBD_BOOT_PROMISE__ = fetch('/api/storefront-bootstrap', { cache: 'no-store' })
+            .then(function (r) {
+              return r.ok ? r.json() : null;
+            })
+            .catch(function () {
+              return null;
+            });
+        }
+      } catch (e) {}
+    </script>
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Hind+Siliguri:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
+      rel="preload"
+      as="style"
+      href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      onload="this.onload=null;this.rel='stylesheet'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "Store",
         "name": "Fashion BD",
         "url": "https://ais-pre-zpxvpxlo6aoctkipuzbf5e-812877704657.asia-northeast1.run.app/",
-        "logo": "https://ais-pre-zpxvpxlo6aoctkipuzbf5e-812877704657.asia-northeast1.run.app/src/assets/images/store_logo_emblem_1794973603345.jpg",
+        "logo": "https://ais-pre-zpxvpxlo6aoctkipuzbf5e-812877704657.asia-northeast1.run.app/api/media/settings/logoUrl",
         "description": "Fashion BD — বাংলাদেশের বিশ্বস্ত অনলাইন ফ্যাশন ও লাইফস্টাইল শপ।",
         "currenciesAccepted": "BDT",
         "paymentAccepted": "Cash on Delivery, bKash, Nagad"

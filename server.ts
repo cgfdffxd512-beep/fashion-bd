@@ -262,7 +262,25 @@ async function parseFirestoreError(resp: globalThis.Response): Promise<Firestore
   return new FirestoreRestError(resp.status, body.slice(0, 400) || `HTTP ${resp.status}`, isQuota);
 }
 
+interface CompressedJsonEntry {
+  jsonBuf: Buffer;
+  gzBuf: Buffer;
+  brBuf: Buffer;
+}
+
+interface DecodedMediaEntry {
+  mime: string;
+  buf: Buffer;
+  etag: string;
+}
+
 let memoryCatalogCache: StorefrontCacheSnapshot | null = null;
+let memoryPublicCache: {
+  updatedAt: number;
+  payload: ReturnType<typeof toPublicBootstrapPayload>;
+  responses: Map<string, CompressedJsonEntry>;
+} | null = null;
+const memoryMediaCache = new Map<string, DecodedMediaEntry>();
 let inflightBootstrapFetch: Promise<StorefrontCacheSnapshot | null> | null = null;
 let lastQuotaErrorAt = 0;
 
@@ -290,6 +308,8 @@ function readDiskSnapshot(): StorefrontCacheSnapshot | null {
 
 function writeDiskSnapshot(snapshot: StorefrontCacheSnapshot): void {
   memoryCatalogCache = snapshot;
+  memoryPublicCache = null;
+  memoryMediaCache.clear();
   try {
     fs.mkdirSync(CACHE_DIR, { recursive: true });
     fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot), 'utf-8');
@@ -416,18 +436,56 @@ function toPublicBootstrapPayload(snapshot: StorefrontCacheSnapshot): {
   };
 }
 
-function sendCompactJson(req: Request, res: Response, payload: unknown): void {
-  const jsonStr = JSON.stringify(payload);
+function sendPublicBootstrap(
+  req: Request,
+  res: Response,
+  snapshot: StorefrontCacheSnapshot,
+  source: string,
+  quotaLimited = false
+): void {
+  if (!memoryPublicCache || memoryPublicCache.updatedAt !== snapshot.updatedAt) {
+    memoryPublicCache = {
+      updatedAt: snapshot.updatedAt,
+      payload: toPublicBootstrapPayload(snapshot),
+      responses: new Map(),
+    };
+  }
+
+  const cacheKey = `${source}|${quotaLimited ? 1 : 0}`;
+  let entry = memoryPublicCache.responses.get(cacheKey);
+  if (!entry) {
+    const jsonBuf = Buffer.from(
+      JSON.stringify({
+        ok: true,
+        source,
+        ...(quotaLimited ? { quotaLimited: true } : {}),
+        ...memoryPublicCache.payload,
+      }),
+      'utf-8'
+    );
+    const gzBuf = zlib.gzipSync(jsonBuf, { level: 6 });
+    const brBuf = zlib.brotliCompressSync(jsonBuf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+    });
+    entry = { jsonBuf, gzBuf, brBuf };
+    memoryPublicCache.responses.set(cacheKey, entry);
+  }
+
   const acceptEncoding = req.header('accept-encoding') || '';
-  if (acceptEncoding.includes('gzip') && jsonStr.length > 2048) {
-    const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf-8'));
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Encoding', 'gzip');
-    res.setHeader('Vary', 'Accept-Encoding');
-    res.send(gz);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Vary', 'Accept-Encoding');
+
+  if (acceptEncoding.includes('br')) {
+    res.setHeader('Content-Encoding', 'br');
+    res.send(entry.brBuf);
     return;
   }
-  res.json(payload);
+  if (acceptEncoding.includes('gzip')) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.send(entry.gzBuf);
+    return;
+  }
+  res.send(entry.jsonBuf);
 }
 
 async function fetchCatalogFromFirestoreRest(): Promise<StorefrontCacheSnapshot | null> {
@@ -552,54 +610,69 @@ async function startServer() {
       return;
     }
 
-    let snapshot = readDiskSnapshot();
-    if (!snapshot) {
-      try {
-        snapshot = await fetchCatalogFromFirestoreRest();
-      } catch {
-        snapshot = null;
+    const mediaKey = `${kind}:${id}`;
+    let entry = memoryMediaCache.get(mediaKey);
+
+    if (!entry) {
+      let snapshot = readDiskSnapshot();
+      if (!snapshot) {
+        try {
+          snapshot = await fetchCatalogFromFirestoreRest();
+        } catch {
+          snapshot = null;
+        }
       }
-    }
 
-    if (!snapshot) {
-      res.status(404).end();
-      return;
-    }
-
-    let rawDataUrl = '';
-    if (kind === 'settings') {
-      if ((SETTINGS_IMAGE_FIELDS as readonly string[]).includes(id)) {
-        const val = snapshot.settings?.[id];
-        if (typeof val === 'string') rawDataUrl = val;
+      if (!snapshot) {
+        res.status(404).end();
+        return;
       }
-    } else if (kind === 'categories') {
-      const cat = snapshot.categories.find((c) => c.id === id);
-      if (cat && typeof cat.imageUrl === 'string') rawDataUrl = cat.imageUrl;
-    } else if (kind === 'products') {
-      const prod = snapshot.products.find((p) => p.id === id);
-      if (prod && typeof prod.imageUrl === 'string') rawDataUrl = prod.imageUrl;
+
+      let rawDataUrl = '';
+      if (kind === 'settings') {
+        if ((SETTINGS_IMAGE_FIELDS as readonly string[]).includes(id)) {
+          const val = snapshot.settings?.[id];
+          if (typeof val === 'string') rawDataUrl = val;
+        }
+      } else if (kind === 'categories') {
+        const cat = snapshot.categories.find((c) => c.id === id);
+        if (cat && typeof cat.imageUrl === 'string') rawDataUrl = cat.imageUrl;
+      } else if (kind === 'products') {
+        const prod = snapshot.products.find((p) => p.id === id);
+        if (prod && typeof prod.imageUrl === 'string') rawDataUrl = prod.imageUrl;
+      }
+
+      const match = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+      if (!match) {
+        res.status(404).end();
+        return;
+      }
+
+      entry = {
+        mime: match[1],
+        buf: Buffer.from(match[2], 'base64'),
+        etag: `"${shortHash(rawDataUrl)}"`,
+      };
+      if (memoryMediaCache.size >= 1000) {
+        memoryMediaCache.clear();
+      }
+      memoryMediaCache.set(mediaKey, entry);
     }
 
-    const match = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
-    if (!match) {
-      res.status(404).end();
-      return;
-    }
+    const hasVersion = typeof req.query.v === 'string' && req.query.v.length > 0;
+    res.setHeader('Content-Type', entry.mime);
+    res.setHeader(
+      'Cache-Control',
+      hasVersion ? 'public, max-age=31536000, immutable' : 'public, max-age=86400'
+    );
+    res.setHeader('ETag', entry.etag);
 
-    const mime = match[1];
-    const buf = Buffer.from(match[2], 'base64');
-    const etag = `"${shortHash(rawDataUrl)}"`;
-
-    res.setHeader('Content-Type', mime);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('ETag', etag);
-
-    if (req.header('if-none-match') === etag) {
+    if (req.header('if-none-match') === entry.etag) {
       res.status(304).end();
       return;
     }
 
-    res.send(buf);
+    res.send(entry.buf);
   });
 
   // Public Storefront Bootstrap (fast cached live catalog for fresh/incognito sessions)
@@ -613,22 +686,13 @@ async function startServer() {
       Date.now() - existing.updatedAt < BOOTSTRAP_TTL_MS &&
       (existing.products.length > 0 || existing.settings)
     ) {
-      sendCompactJson(req, res, {
-        ok: true,
-        source: 'server-cache',
-        ...toPublicBootstrapPayload(existing),
-      });
+      sendPublicBootstrap(req, res, existing, 'server-cache', false);
       return;
     }
 
     if (!force && lastQuotaErrorAt > 0 && Date.now() - lastQuotaErrorAt < QUOTA_COOLDOWN_MS) {
       if (existing && (existing.products.length > 0 || existing.settings)) {
-        sendCompactJson(req, res, {
-          ok: true,
-          source: 'server-cache-fallback',
-          quotaLimited: true,
-          ...toPublicBootstrapPayload(existing),
-        });
+        sendPublicBootstrap(req, res, existing, 'server-cache-fallback', true);
         return;
       }
       res.json({
@@ -650,20 +714,8 @@ async function startServer() {
 
     try {
       const fresh = await fetchCatalogFromFirestoreRest();
-      if (fresh && (fresh.products.length > 0 || fresh.settings)) {
-        sendCompactJson(req, res, {
-          ok: true,
-          source: 'firestore',
-          ...toPublicBootstrapPayload(fresh),
-        });
-        return;
-      }
       if (fresh) {
-        sendCompactJson(req, res, {
-          ok: true,
-          source: 'firestore',
-          ...toPublicBootstrapPayload(fresh),
-        });
+        sendPublicBootstrap(req, res, fresh, 'firestore', false);
         return;
       }
     } catch (err) {
@@ -684,12 +736,7 @@ async function startServer() {
     }
 
     if (existing && (existing.products.length > 0 || existing.settings)) {
-      sendCompactJson(req, res, {
-        ok: true,
-        source: 'server-cache-fallback',
-        quotaLimited: isQuotaErr,
-        ...toPublicBootstrapPayload(existing),
-      });
+      sendPublicBootstrap(req, res, existing, 'server-cache-fallback', isQuotaErr);
       return;
     }
 
@@ -1091,6 +1138,92 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const staticCompressCache = new Map<
+      string,
+      { contentType: string; raw: Buffer; gz: Buffer; br: Buffer; mtimeMs: number }
+    >();
+
+    const TEXT_MIME_BY_EXT: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.txt': 'text/plain; charset=utf-8',
+      '.xml': 'application/xml; charset=utf-8',
+    };
+
+    const sendCompressedStaticFile = (
+      req: Request,
+      res: Response,
+      resolvedPath: string,
+      isHtml: boolean
+    ): boolean => {
+      const ext = path.extname(resolvedPath).toLowerCase();
+      const contentType = TEXT_MIME_BY_EXT[ext];
+      if (!contentType) return false;
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(resolvedPath);
+        if (!stat.isFile()) return false;
+      } catch {
+        return false;
+      }
+
+      let cached = staticCompressCache.get(resolvedPath);
+      if (!cached || cached.mtimeMs !== stat.mtimeMs) {
+        const raw = fs.readFileSync(resolvedPath);
+        const gz = zlib.gzipSync(raw, { level: 6 });
+        const br = zlib.brotliCompressSync(raw, {
+          params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+        });
+        cached = { contentType, raw, gz, br, mtimeMs: stat.mtimeMs };
+        staticCompressCache.set(resolvedPath, cached);
+      }
+
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('Vary', 'Accept-Encoding');
+      if (isHtml) {
+        res.setHeader(
+          'Cache-Control',
+          'no-store, no-cache, must-revalidate, proxy-revalidate'
+        );
+      } else if (resolvedPath.includes(`${path.sep}assets${path.sep}`)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+
+      const acceptEncoding = req.header('accept-encoding') || '';
+      if (acceptEncoding.includes('br')) {
+        res.setHeader('Content-Encoding', 'br');
+        res.send(cached.br);
+      } else if (acceptEncoding.includes('gzip')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.send(cached.gz);
+      } else {
+        res.send(cached.raw);
+      }
+      return true;
+    };
+
+    app.use((req: Request, res: Response, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      const reqRel = req.path === '/' ? 'index.html' : req.path.replace(/^\/+/, '');
+      const resolved = path.resolve(distDir, reqRel);
+      if (!resolved.startsWith(distDir + path.sep)) {
+        next();
+        return;
+      }
+      if (sendCompressedStaticFile(req, res, resolved, reqRel === 'index.html')) {
+        return;
+      }
+      next();
+    });
+
     app.use(
       express.static(distDir, {
         setHeaders: (res, filePath) => {
@@ -1105,17 +1238,26 @@ async function startServer() {
         },
       })
     );
-    app.get('*', (_req: Request, res: Response) => {
-      res.setHeader(
-        'Cache-Control',
-        'no-store, no-cache, must-revalidate, proxy-revalidate'
-      );
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.get('*', (req: Request, res: Response) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (!sendCompressedStaticFile(req, res, indexFile, true)) {
+        res.setHeader(
+          'Cache-Control',
+          'no-store, no-cache, must-revalidate, proxy-revalidate'
+        );
+        res.sendFile(indexFile);
+      }
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    setTimeout(() => {
+      const snap = readDiskSnapshot();
+      if (!snap || Date.now() - snap.updatedAt >= BOOTSTRAP_TTL_MS) {
+        void fetchCatalogFromFirestoreRest().catch(() => {});
+      }
+    }, 300);
   });
 }
 

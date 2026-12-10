@@ -6,6 +6,11 @@ interface SmartImageProps {
   alt: string;
   className?: string;
   fallbackLabel?: string;
+  loading?: 'lazy' | 'eager';
+  decoding?: 'async' | 'sync' | 'auto';
+  fetchPriority?: 'high' | 'low' | 'auto';
+  width?: number;
+  height?: number;
 }
 
 export function SmartImage({
@@ -13,6 +18,11 @@ export function SmartImage({
   alt,
   className = 'w-full h-full object-cover',
   fallbackLabel,
+  loading = 'lazy',
+  decoding = 'async',
+  fetchPriority,
+  width,
+  height,
 }: SmartImageProps) {
   const [failed, setFailed] = useState(false);
 
@@ -40,6 +50,11 @@ export function SmartImage({
     <img
       src={src}
       alt={alt}
+      loading={loading}
+      decoding={decoding}
+      fetchPriority={fetchPriority}
+      width={width}
+      height={height}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}

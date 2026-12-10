@@ -1,10 +1,19 @@
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ArrowLeft, LogIn, ShieldAlert } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { AdminDashboard } from './components/AdminDashboard';
-import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Storefront } from './components/Storefront';
+
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({
+    default: m.AdminDashboard,
+  }))
+);
+const CartCheckoutDrawer = lazy(() =>
+  import('./components/CartCheckoutDrawer').then((m) => ({
+    default: m.CartCheckoutDrawer,
+  }))
+);
 import {
   auth,
   FIRESTORE_UPGRADE_URL,
@@ -88,6 +97,7 @@ function StoreApp() {
     }
   });
   const [cartOpen, setCartOpen] = useState(false);
+  const [hasOpenedCart, setHasOpenedCart] = useState(false);
   const [cartInitialStep, setCartInitialStep] = useState<'cart' | 'checkout'>(
     'cart'
   );
@@ -491,6 +501,7 @@ function StoreApp() {
 
     if (openCart) {
       setCartInitialStep('checkout');
+      setHasOpenedCart(true);
       setCartOpen(true);
     }
   };
@@ -628,24 +639,32 @@ function StoreApp() {
             </div>
           </div>
         )}
-        <AdminDashboard
-          settings={settings}
-          categories={categories}
-          products={products}
-          orders={orders}
-          customers={customers}
-          pages={pages}
-          admins={admins}
-          user={user}
-          isPrimaryOwner={isPrimaryOwner}
-          syncStatus={syncStatus}
-          liveProductCount={liveProductCount}
-          syncingNow={syncingNow}
-          syncMessage={syncMessage}
-          onRetrySync={handleRetrySync}
-          onExitAdmin={() => setViewMode('store')}
-          onSignOut={handleSignOut}
-        />
+        <Suspense
+          fallback={
+            <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-sm text-slate-500">
+              অ্যাডমিন ড্যাশবোর্ড লোড হচ্ছে...
+            </div>
+          }
+        >
+          <AdminDashboard
+            settings={settings}
+            categories={categories}
+            products={products}
+            orders={orders}
+            customers={customers}
+            pages={pages}
+            admins={admins}
+            user={user}
+            isPrimaryOwner={isPrimaryOwner}
+            syncStatus={syncStatus}
+            liveProductCount={liveProductCount}
+            syncingNow={syncingNow}
+            syncMessage={syncMessage}
+            onRetrySync={handleRetrySync}
+            onExitAdmin={() => setViewMode('store')}
+            onSignOut={handleSignOut}
+          />
+        </Suspense>
       </>
     );
   }
@@ -698,6 +717,10 @@ function StoreApp() {
                 <img
                   src={settings.logoUrl}
                   alt={settings.siteName}
+                  width={40}
+                  height={40}
+                  decoding="async"
+                  fetchPriority="high"
                   className="w-full h-full object-cover"
                 />
               </div>
@@ -741,10 +764,12 @@ function StoreApp() {
           onAddToCart={handleAddToCart}
           onOpenCart={() => {
             setCartInitialStep('cart');
+            setHasOpenedCart(true);
             setCartOpen(true);
           }}
           onOpenCheckout={() => {
             setCartInitialStep(cart.length > 0 ? 'checkout' : 'cart');
+            setHasOpenedCart(true);
             setCartOpen(true);
           }}
           onOpenAdmin={() => setViewMode('admin')}
@@ -757,19 +782,23 @@ function StoreApp() {
         />
       )}
 
-      <CartCheckoutDrawer
-        isOpen={cartOpen}
-        initialStep={cartInitialStep}
-        onClose={() => setCartOpen(false)}
-        items={cart}
-        settings={settings}
-        customerUid={user ? user.uid : 'guest'}
-        customerDefaultName={user?.displayName || ''}
-        customerDefaultEmail={user?.email || ''}
-        onUpdateQty={handleUpdateQty}
-        onRemoveItem={handleRemoveItem}
-        onClearCart={() => setCart([])}
-      />
+      {(cartOpen || hasOpenedCart) && (
+        <Suspense fallback={null}>
+          <CartCheckoutDrawer
+            isOpen={cartOpen}
+            initialStep={cartInitialStep}
+            onClose={() => setCartOpen(false)}
+            items={cart}
+            settings={settings}
+            customerUid={user ? user.uid : 'guest'}
+            customerDefaultName={user?.displayName || ''}
+            customerDefaultEmail={user?.email || ''}
+            onUpdateQty={handleUpdateQty}
+            onRemoveItem={handleRemoveItem}
+            onClearCart={() => setCart([])}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

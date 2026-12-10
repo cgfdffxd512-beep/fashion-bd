@@ -19,7 +19,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { formatWhatsAppDigits } from '../lib/storeService';
 import type {
   CartItem,
@@ -29,8 +29,13 @@ import type {
   Product,
   SiteSettings,
 } from '../types/store';
-import { ProductDetailModal } from './ProductDetailModal';
 import { SmartImage } from './SmartImage';
+
+const ProductDetailModal = lazy(() =>
+  import('./ProductDetailModal').then((m) => ({
+    default: m.ProductDetailModal,
+  }))
+);
 
 interface StorefrontProps {
   settings: SiteSettings;
@@ -138,6 +143,23 @@ export function Storefront({
   const [mobileTab, setMobileTab] = useState<'home' | 'products' | 'pages'>(
     'home'
   );
+  const [showAllSections, setShowAllSections] = useState(false);
+
+  useEffect(() => {
+    if (showAllSections) return;
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      const w = window as Window & {
+        requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback: (id: number) => void;
+      };
+      const id = w.requestIdleCallback(() => setShowAllSections(true), {
+        timeout: 150,
+      });
+      return () => w.cancelIdleCallback(id);
+    }
+    const timer = setTimeout(() => setShowAllSections(true), 80);
+    return () => clearTimeout(timer);
+  }, [showAllSections]);
 
   const currency = settings.currencySymbol || '৳';
   const totalCartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
@@ -248,6 +270,13 @@ export function Storefront({
     return activeCategories.filter((c) => c.id === effectiveSelectedCategoryId);
   }, [activeCategories, effectiveSelectedCategoryId]);
 
+  const isFilteringOrSearching =
+    effectiveSelectedCategoryId !== 'all' || searchQuery.trim().length > 0;
+  const visibleCategoriesToDisplay =
+    showAllSections || isFilteringOrSearching
+      ? categoriesToDisplay
+      : categoriesToDisplay.slice(0, 4);
+
   const handleSelectCategory = (catId: string, scrollToShowcase = false) => {
     setActivePageSlug(null);
     setSelectedCategoryId(catId);
@@ -310,7 +339,11 @@ export function Storefront({
     }
   };
 
-  const renderProductCard = (product: Product, pIdx: number) => {
+  const renderProductCard = (
+    product: Product,
+    pIdx: number,
+    isFirstSection = false
+  ) => {
     const swatch = CARD_SWATCH_TINTS[pIdx % CARD_SWATCH_TINTS.length];
     const hasDiscount =
       product.discountPrice > 0 && product.discountPrice < product.price;
@@ -320,11 +353,14 @@ export function Storefront({
       : 0;
     const outOfStock = product.stock <= 0;
     const justAdded = addedProductId === product.id;
+    const isAboveFold = isFirstSection && pIdx < 4;
 
     return (
       <article
         key={product.id}
-        className={`group border ${cardSurfaceClass} rounded-2xl p-2.5 sm:p-3 flex flex-col justify-between shadow-sm hover:shadow-md transition-all`}
+        className={`group border ${cardSurfaceClass} rounded-2xl p-2.5 sm:p-3 flex flex-col justify-between shadow-sm hover:shadow-md transition-all ${
+          isAboveFold ? '' : 'product-card-opt'
+        }`}
       >
         <button
           type="button"
@@ -339,6 +375,10 @@ export function Storefront({
               src={product.imageUrl}
               alt={product.name}
               fallbackLabel={product.name}
+              loading={isAboveFold ? 'eager' : 'lazy'}
+              fetchPriority={isAboveFold ? 'high' : undefined}
+              width={240}
+              height={144}
               className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
             />
             <span className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-100 text-[10px] font-semibold tabular-nums shadow-xs">
@@ -456,6 +496,10 @@ export function Storefront({
                 <SmartImage
                   src={settings.logoUrl}
                   alt={settings.siteName}
+                  loading="eager"
+                  fetchPriority="high"
+                  width={40}
+                  height={40}
                   className="w-full h-full object-cover"
                 />
               ) : (
@@ -632,6 +676,9 @@ export function Storefront({
                   <SmartImage
                     src={settings.profileImageUrl}
                     alt={settings.ownerName || settings.siteName}
+                    loading="lazy"
+                    width={64}
+                    height={64}
                     className="w-full h-full object-cover"
                   />
                 </div>
@@ -718,6 +765,10 @@ export function Storefront({
                           <SmartImage
                             src={cat.imageUrl}
                             alt={cat.name}
+                            loading={idx < 4 ? 'eager' : 'lazy'}
+                            fetchPriority={idx < 4 ? 'high' : undefined}
+                            width={56}
+                            height={56}
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -811,7 +862,7 @@ export function Storefront({
 
             {/* Section 2: Category-by-Category Showcase Strips */}
             <div id="products-showcase" className="space-y-6 scroll-mt-20">
-              {categoriesToDisplay.map((cat, catIdx) => {
+              {visibleCategoriesToDisplay.map((cat, catIdx) => {
                 const catProducts = productsByCategory.grouped.get(cat.id) ?? [];
                 const isSingleSelected = effectiveSelectedCategoryId === cat.id;
                 if (catProducts.length === 0 && !isSingleSelected) return null;
@@ -828,7 +879,12 @@ export function Storefront({
                 );
 
                 return (
-                  <section key={cat.id} className="space-y-3.5">
+                  <section
+                    key={cat.id}
+                    className={
+                      catIdx > 0 ? 'space-y-3.5 product-section-opt' : 'space-y-3.5'
+                    }
+                  >
                     {/* Centered Soft Pastel Category Header Strip */}
                     <div
                       className={`w-full rounded-2xl border border-slate-200/70 dark:border-slate-800 bg-gradient-to-r ${tint.headerGrad} py-2.5 px-4 flex items-center justify-center gap-2.5 shadow-xs`}
@@ -872,7 +928,7 @@ export function Storefront({
                       /* Responsive 2-col Mobile, 4-col Desktop Product Grid */
                       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
                         {catProducts.map((product, pIdx) =>
-                          renderProductCard(product, pIdx)
+                          renderProductCard(product, pIdx, catIdx === 0)
                         )}
                       </div>
                     )}
@@ -1003,6 +1059,9 @@ export function Storefront({
                   <SmartImage
                     src={settings.offerImageUrl}
                     alt={settings.offerTitle}
+                    loading="lazy"
+                    width={480}
+                    height={240}
                     className="w-full h-full object-cover"
                   />
                 </div>
@@ -1193,13 +1252,15 @@ export function Storefront({
 
       {/* Product Detail Modal */}
       {selectedProduct && (
-        <ProductDetailModal
-          key={selectedProduct.id}
-          product={selectedProduct}
-          settings={settings}
-          onClose={() => setSelectedProduct(null)}
-          onAddToCart={onAddToCart}
-        />
+        <Suspense fallback={null}>
+          <ProductDetailModal
+            key={selectedProduct.id}
+            product={selectedProduct}
+            settings={settings}
+            onClose={() => setSelectedProduct(null)}
+            onAddToCart={onAddToCart}
+          />
+        </Suspense>
       )}
 
       {/* Signed-in Customer Order History Modal */}

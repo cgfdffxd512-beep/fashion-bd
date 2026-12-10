@@ -67,6 +67,10 @@ export function ProductDetailModal({
               src={product.imageUrl}
               alt={product.name}
               fallbackLabel={product.name}
+              loading="eager"
+              fetchPriority="high"
+              width={400}
+              height={400}
               className="w-full h-full object-cover"
             />
           </div>

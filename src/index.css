@@ -25,6 +25,25 @@
 }
 
 .font-mono-num {
-  font-family: 'JetBrains Mono', monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-variant-numeric: tabular-nums;
+}
+
+.product-section-opt {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 360px;
+}
+
+.product-card-opt {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }

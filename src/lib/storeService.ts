@@ -150,23 +150,7 @@ export async function fetchStorefrontBootstrap(options?: {
   pages: CustomPage[];
 }> {
   try {
-    const endpoint = options?.force
-      ? '/api/storefront-bootstrap?force=1'
-      : '/api/storefront-bootstrap';
-    const resp = await fetch(endpoint, { cache: 'no-store' });
-    const contentType = resp.headers.get('content-type') || '';
-    if (!resp.ok || !contentType.includes('application/json')) {
-      return {
-        ok: false,
-        errorCode: 'API_UNAVAILABLE',
-        errorDetail: `HTTP ${resp.status}`,
-        settings: null,
-        categories: [],
-        products: [],
-        pages: [],
-      };
-    }
-    const data = (await resp.json()) as {
+    type BootstrapResponsePayload = {
       ok?: boolean;
       source?: string;
       quotaLimited?: boolean;
@@ -177,6 +161,44 @@ export async function fetchStorefrontBootstrap(options?: {
       products?: Product[];
       pages?: CustomPage[];
     };
+
+    let data: BootstrapResponsePayload | null = null;
+
+    if (!options?.force && typeof window !== 'undefined') {
+      const win = window as Window & { __FBD_BOOT_PROMISE__?: Promise<unknown> };
+      const earlyPromise = win.__FBD_BOOT_PROMISE__;
+      if (earlyPromise) {
+        delete win.__FBD_BOOT_PROMISE__;
+        try {
+          const resolved = await earlyPromise;
+          if (resolved && typeof resolved === 'object') {
+            data = resolved as BootstrapResponsePayload;
+          }
+        } catch {
+          data = null;
+        }
+      }
+    }
+
+    if (!data) {
+      const endpoint = options?.force
+        ? '/api/storefront-bootstrap?force=1'
+        : '/api/storefront-bootstrap';
+      const resp = await fetch(endpoint, { cache: 'no-store' });
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok || !contentType.includes('application/json')) {
+        return {
+          ok: false,
+          errorCode: 'API_UNAVAILABLE',
+          errorDetail: `HTTP ${resp.status}`,
+          settings: null,
+          categories: [],
+          products: [],
+          pages: [],
+        };
+      }
+      data = (await resp.json()) as BootstrapResponsePayload;
+    }
 
     if (!data.ok) {
       return {

@@ -367,9 +367,9 @@ export function Storefront({
           onClick={() => setSelectedProduct(product)}
           className="text-left w-full block focus:outline-none"
         >
-          {/* Slightly smaller compact image container so product details stand out */}
+          {/* Generous aspect ratio so the full product photo is clearly visible */}
           <div
-            className={`relative h-28 sm:h-36 w-full rounded-xl overflow-hidden ${swatch} flex items-center justify-center`}
+            className={`relative aspect-[4/5] sm:aspect-square w-full rounded-xl overflow-hidden ${swatch} flex items-center justify-center`}
           >
             <SmartImage
               src={product.imageUrl}
@@ -377,9 +377,9 @@ export function Storefront({
               fallbackLabel={product.name}
               loading={isAboveFold ? 'eager' : 'lazy'}
               fetchPriority={isAboveFold ? 'high' : undefined}
-              width={240}
-              height={144}
-              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+              width={320}
+              height={400}
+              className="w-full h-full object-cover object-center group-hover:scale-[1.03] transition-transform duration-300"
             />
             <span className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-100 text-[10px] font-semibold tabular-nums shadow-xs">
               {outOfStock ? 'স্টক নেই' : `স্টক: ${product.stock}`}

@@ -36,7 +36,7 @@
 
 .product-card-opt {
   content-visibility: auto;
-  contain-intrinsic-size: auto 260px;
+  contain-intrinsic-size: auto 350px;
 }
 
 .no-scrollbar::-webkit-scrollbar {

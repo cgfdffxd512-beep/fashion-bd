@@ -60,24 +60,24 @@ export function ProductDetailModal({
           <X className="w-4 h-4" />
         </button>
 
-        {/* Left Image (slightly more compact for clearer product details) */}
-        <div className="md:w-[40%] bg-slate-50 dark:bg-slate-800/60 p-4 sm:p-6 flex items-center justify-center shrink-0">
-          <div className="w-full max-w-[240px] sm:max-w-[280px] md:max-w-full aspect-square rounded-xl overflow-hidden bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700 shadow-xs">
+        {/* Left Image (full product clearly visible without cropping) */}
+        <div className="md:w-[45%] bg-slate-50 dark:bg-slate-800/60 p-4 sm:p-6 flex items-center justify-center shrink-0">
+          <div className="w-full max-w-[320px] sm:max-w-[360px] md:max-w-full aspect-[4/5] rounded-xl overflow-hidden bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700 shadow-xs">
             <SmartImage
               src={product.imageUrl}
               alt={product.name}
               fallbackLabel={product.name}
               loading="eager"
               fetchPriority="high"
-              width={400}
-              height={400}
-              className="w-full h-full object-cover"
+              width={480}
+              height={600}
+              className="w-full h-full object-contain"
             />
           </div>
         </div>
 
         {/* Right Purchase Module */}
-        <div className="md:w-[60%] p-5 sm:p-6 md:p-7 overflow-y-auto flex flex-col justify-between space-y-5">
+        <div className="md:w-[55%] p-5 sm:p-6 md:p-7 overflow-y-auto flex flex-col justify-between space-y-5">
           <div className="space-y-3.5">
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-2 pr-8">
               <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">

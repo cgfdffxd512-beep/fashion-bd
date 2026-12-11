@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import { formatWhatsAppDigits } from '../lib/storeService';
+import { formatWhatsAppDigits } from '../lib/fastCatalog';
 import type {
   CartItem,
   Category,

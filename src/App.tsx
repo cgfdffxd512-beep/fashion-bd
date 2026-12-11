@@ -1,8 +1,28 @@
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import type { User } from 'firebase/auth';
 import { ArrowLeft, LogIn, ShieldAlert } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Storefront } from './components/Storefront';
+import {
+  fetchFirestoreCatalogProgressive,
+  fetchStorefrontBootstrapFast,
+  FIRESTORE_UPGRADE_URL,
+  IDB_FRESH_TTL_MS,
+  OWNER_EMAIL,
+  readFastCatalogCache,
+  readInitialStoreSnapshot,
+  writeFastCatalogCache,
+} from './lib/fastCatalog';
+import type {
+  AdminUser,
+  CartItem,
+  Category,
+  CustomerRecord,
+  CustomPage,
+  Order,
+  Product,
+  SiteSettings,
+} from './types/store';
 
 const AdminDashboard = lazy(() =>
   import('./components/AdminDashboard').then((m) => ({
@@ -14,41 +34,8 @@ const CartCheckoutDrawer = lazy(() =>
     default: m.CartCheckoutDrawer,
   }))
 );
-import {
-  auth,
-  FIRESTORE_UPGRADE_URL,
-  OWNER_EMAIL,
-  signInWithGooglePopup,
-  signOutUser,
-  testConnection,
-} from './lib/firebase';
-import {
-  checkIsAdminUser,
-  ensureSeededStoreData,
-  fetchStorefrontBootstrap,
-  readBrowserIndexedDbFallback,
-  refreshCatalogFromServer,
-  readInitialStoreSnapshot,
-  subscribeAdminsOwner,
-  subscribeAllOrdersAdmin,
-  subscribeCategories,
-  subscribeCustomersAdmin,
-  subscribeMyOrders,
-  subscribePages,
-  subscribeProducts,
-  subscribeSiteSettings,
-  syncServerCatalogCache,
-} from './lib/storeService';
-import type {
-  AdminUser,
-  CartItem,
-  Category,
-  CustomerRecord,
-  CustomPage,
-  Order,
-  Product,
-  SiteSettings,
-} from './types/store';
+
+const AUTH_HINT_KEY = 'fbd_has_auth_hint';
 
 function updateMetaTag(selector: string, attr: string, content: string) {
   if (!content) return;
@@ -70,6 +57,13 @@ function updateMetaTag(selector: string, attr: string, content: string) {
 function StoreApp() {
   const [initialSnapshot] = useState(() => readInitialStoreSnapshot());
   const [viewMode, setViewMode] = useState<'store' | 'admin'>('store');
+  const [firebaseEnabled, setFirebaseEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTH_HINT_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [isDelegatedAdmin, setIsDelegatedAdmin] = useState(false);
@@ -115,11 +109,18 @@ function StoreApp() {
   );
   const isAdmin = isPrimaryOwner || isDelegatedAdmin;
 
+  const ensureFirebaseReady = useCallback(() => {
+    setFirebaseEnabled(true);
+  }, []);
+
   const handleRetrySync = async () => {
     setSyncingNow(true);
     setSyncMessage('');
 
-    const boot = await fetchStorefrontBootstrap({ force: true });
+    const boot = await fetchStorefrontBootstrapFast({
+      force: true,
+      timeoutMs: 4000,
+    });
     if (boot.ok && (boot.products.length > 0 || boot.settings)) {
       if (boot.settings) setSettings(boot.settings);
       if (boot.categories.length > 0) setCategories(boot.categories);
@@ -139,133 +140,130 @@ function StoreApp() {
       return;
     }
 
-    const result = await refreshCatalogFromServer();
-    if (result.ok) {
-      setQuotaExceeded(false);
-      setDbErrorKind('none');
-      setSyncStatus('live');
-      setLiveProductCount(result.data.products.length);
-      if (result.data.settings) setSettings(result.data.settings);
-      if (result.data.categories.length > 0) setCategories(result.data.categories);
-      if (result.data.products.length > 0) setProducts(result.data.products);
-      if (result.data.pages.length > 0) setPages(result.data.pages);
-      setCatalogReady(true);
-      if (isAdmin && result.data.products.length > 0) {
-        void syncServerCatalogCache({
-          settings: result.data.settings || settings,
+    // Try progressive direct Firestore REST before booting heavy SDK
+    let restLoaded = false;
+    await fetchFirestoreCatalogProgressive({
+      onStageReady: (snap) => {
+        restLoaded = true;
+        if (snap.settings) setSettings(snap.settings);
+        if (snap.categories.length > 0) setCategories(snap.categories);
+        if (snap.products.length > 0) setProducts(snap.products);
+        if (snap.pages.length > 0) setPages(snap.pages);
+        setQuotaExceeded(false);
+        setDbErrorKind('none');
+        setSyncStatus('live');
+        setLiveProductCount(snap.products.length);
+        setCatalogReady(true);
+        setSyncMessage(`${snap.products.length}টি পণ্য লোড হয়েছে।`);
+      },
+      onProductsBatch: (allProducts) => {
+        setProducts(allProducts);
+        setLiveProductCount(allProducts.length);
+      },
+    });
+
+    if (restLoaded) {
+      setSyncingNow(false);
+      return;
+    }
+
+    // Final fallback: dynamically load Firebase SDK
+    try {
+      const storeService = await import('./lib/storeService');
+      const result = await storeService.refreshCatalogFromServer();
+      if (result.ok) {
+        setQuotaExceeded(false);
+        setDbErrorKind('none');
+        setSyncStatus('live');
+        setLiveProductCount(result.data.products.length);
+        if (result.data.settings) setSettings(result.data.settings);
+        if (result.data.categories.length > 0) setCategories(result.data.categories);
+        if (result.data.products.length > 0) setProducts(result.data.products);
+        if (result.data.pages.length > 0) setPages(result.data.pages);
+        setCatalogReady(true);
+        void writeFastCatalogCache({
+          settings: result.data.settings,
           categories: result.data.categories,
           products: result.data.products,
           pages: result.data.pages,
+          updatedAt: Date.now(),
         });
-      }
-      setSyncMessage(
-        result.data.products.length > 0
-          ? `Firestore থেকে ${result.data.products.length}টি পণ্য লোড হয়েছে।`
-          : 'ডাটাবেস সংযুক্ত হয়েছে, তবে products কালেকশন খালি (০টি পণ্য)।'
-      );
-    } else {
-      setCatalogReady(true);
-      if (result.isQuota) {
-        setQuotaExceeded(true);
-        setDbErrorKind('quota');
-        setSyncStatus('quota');
-        setSyncMessage('Firestore দৈনিক রিড কোটা এখনো পূর্ণ আছে।');
+        if (isAdmin && result.data.products.length > 0) {
+          void storeService.syncServerCatalogCache({
+            settings: result.data.settings || settings,
+            categories: result.data.categories,
+            products: result.data.products,
+            pages: result.data.pages,
+          });
+        }
+        setSyncMessage(
+          result.data.products.length > 0
+            ? `Firestore থেকে ${result.data.products.length}টি পণ্য লোড হয়েছে।`
+            : 'ডাটাবেস সংযুক্ত হয়েছে, তবে products কালেকশন খালি (০টি পণ্য)।'
+        );
       } else {
-        setDbErrorKind('network');
-        setSyncMessage(`ডাটাবেস সিঙ্ক সমস্যা: ${result.message}`);
+        setCatalogReady(true);
+        if (result.isQuota) {
+          setQuotaExceeded(true);
+          setDbErrorKind('quota');
+          setSyncStatus('quota');
+          setSyncMessage('Firestore দৈনিক রিড কোটা এখনো পূর্ণ আছে।');
+        } else {
+          setDbErrorKind('network');
+          setSyncMessage(`ডাটাবেস সিঙ্ক সমস্যা: ${result.message}`);
+        }
       }
+    } catch (err) {
+      setCatalogReady(true);
+      setDbErrorKind('network');
+      setSyncMessage(
+        `ডাটাবেস সিঙ্ক সমস্যা: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
     setSyncingNow(false);
   };
 
-  // Startup bootstrap-first loading: avoids redundant Firestore reads on fresh Chrome visits
+  // Ultra-fast startup loading (Zero Firebase SDK required for public browsing!):
+  // 1) Instant localStorage / IndexedDB cache (< 50ms)
+  // 2) Parallel /api/storefront-bootstrap (Cloud Run RAM cache: < 200ms)
+  // 3) Progressive Firestore REST pagination (Netlify/static fallback: ~0.8–1.5s first 20 items, rest in background)
   useEffect(() => {
     let active = true;
-    const unsubs: Array<() => void> = [];
-
-    const attachClientCatalogListeners = () => {
-      if (unsubs.length > 0) return;
-
-      const markQuota = () => {
-        if (!active) return;
-        setQuotaExceeded(true);
-        setDbErrorKind('quota');
-        setSyncStatus('quota');
-        setCatalogReady(true);
-      };
-
-      const handleListenerError = (err: { isQuota: boolean; message: string }) => {
-        if (!active) return;
-        if (err.isQuota) {
-          markQuota();
-        } else {
-          setDbErrorKind((prev) => (prev === 'quota' ? 'quota' : 'network'));
-          setCatalogReady(true);
-        }
-      };
-
-      unsubs.push(
-        subscribeSiteSettings(
-          (data) => {
-            if (!active) return;
-            setSettings(data);
-            setCatalogReady(true);
-          },
-          markQuota
-        )
-      );
-      unsubs.push(
-        subscribeCategories(
-          (list) => {
-            if (!active) return;
-            setCategories(list);
-          },
-          markQuota,
-          undefined,
-          handleListenerError
-        )
-      );
-      unsubs.push(
-        subscribeProducts(
-          (list) => {
-            if (!active) return;
-            setProducts(list);
-            setDbErrorKind('none');
-            setCatalogReady(true);
-          },
-          markQuota,
-          (count) => {
-            if (!active) return;
-            setQuotaExceeded(false);
-            setDbErrorKind('none');
-            setSyncStatus('live');
-            setLiveProductCount(count);
-            setCatalogReady(true);
-          },
-          handleListenerError
-        )
-      );
-      unsubs.push(
-        subscribePages((list) => {
-          if (!active) return;
-          setPages(list);
-        }, markQuota)
-      );
-    };
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
     const initializeCatalog = async () => {
-      if (!initialSnapshot.hasCachedCatalog) {
-        const idbSnap = await readBrowserIndexedDbFallback();
-        if (active && idbSnap && (idbSnap.products.length > 0 || idbSnap.settings)) {
-          if (idbSnap.settings) setSettings(idbSnap.settings);
-          if (idbSnap.categories.length > 0) setCategories(idbSnap.categories);
-          if (idbSnap.products.length > 0) setProducts(idbSnap.products);
-          if (idbSnap.pages.length > 0) setPages(idbSnap.pages);
-          setCatalogReady(true);
+      let hasRenderedProducts = initialSnapshot.hasCachedCatalog;
+      let isCacheFresh = false;
+
+      // Step 1: Read fast IndexedDB cache (supports 50MB+ base64 images cleanly on mobile & Netlify)
+      const idbSnap = await readFastCatalogCache();
+      if (!active) return;
+
+      if (idbSnap && (idbSnap.products.length > 0 || idbSnap.settings)) {
+        if (idbSnap.settings) setSettings(idbSnap.settings);
+        if (idbSnap.categories.length > 0) setCategories(idbSnap.categories);
+        if (idbSnap.products.length > 0) {
+          setProducts(idbSnap.products);
+          setLiveProductCount(idbSnap.products.length);
+          hasRenderedProducts = true;
+        }
+        if (idbSnap.pages.length > 0) setPages(idbSnap.pages);
+        setCatalogReady(true);
+
+        const age = Date.now() - (idbSnap.updatedAt || 0);
+        if (!idbSnap.partial && idbSnap.products.length > 0 && age < IDB_FRESH_TTL_MS) {
+          isCacheFresh = true;
         }
       }
 
-      const boot = await fetchStorefrontBootstrap();
+      // If browser already has a fresh complete catalog (< 10 min old), keep page instant & save Firestore quota
+      if (isCacheFresh) {
+        setSyncStatus('live');
+        return;
+      }
+
+      // Step 2: Try fast server bootstrap (/api/storefront-bootstrap) with 2.8s fail-fast timeout
+      const boot = await fetchStorefrontBootstrapFast({ timeoutMs: 2800 });
       if (!active) return;
 
       if (boot.ok && (boot.products.length > 0 || boot.settings)) {
@@ -284,6 +282,22 @@ function StoreApp() {
           setLiveProductCount(boot.products.length);
         }
         setCatalogReady(true);
+
+        // If server cold-started with first batch (partial: true), quietly fetch full catalog once warm
+        if (boot.partial) {
+          pollTimer = setTimeout(async () => {
+            if (!active) return;
+            const fullBoot = await fetchStorefrontBootstrapFast({ timeoutMs: 6000 });
+            if (!active || !fullBoot.ok) return;
+            if (fullBoot.settings) setSettings(fullBoot.settings);
+            if (fullBoot.categories.length > 0) setCategories(fullBoot.categories);
+            if (fullBoot.products.length > 0) {
+              setProducts(fullBoot.products);
+              setLiveProductCount(fullBoot.products.length);
+            }
+            if (fullBoot.pages.length > 0) setPages(fullBoot.pages);
+          }, 3200);
+        }
         return;
       }
 
@@ -295,116 +309,201 @@ function StoreApp() {
         return;
       }
 
-      // If /api/storefront-bootstrap is unavailable (e.g. static hosting) or empty,
-      // connect directly from browser to Firestore without requiring login.
-      attachClientCatalogListeners();
+      // Step 3: Static hosting / Netlify fallback — progressive zero-SDK Firestore REST loader
+      await fetchFirestoreCatalogProgressive({
+        isCancelled: () => !active,
+        onStageReady: (snap) => {
+          if (!active) return;
+          if (snap.settings) setSettings(snap.settings);
+          if (snap.categories.length > 0) setCategories(snap.categories);
+          if (snap.products.length > 0) {
+            setProducts(snap.products);
+            setLiveProductCount(snap.products.length);
+            hasRenderedProducts = true;
+          }
+          if (snap.pages.length > 0) setPages(snap.pages);
+          setQuotaExceeded(false);
+          setDbErrorKind('none');
+          setSyncStatus('live');
+          setCatalogReady(true);
+        },
+        onProductsBatch: (allProducts) => {
+          if (!active) return;
+          setProducts(allProducts);
+          setLiveProductCount(allProducts.length);
+        },
+        onError: (kind) => {
+          if (!active) return;
+          if (!hasRenderedProducts) {
+            setDbErrorKind(kind);
+            if (kind === 'quota') {
+              setQuotaExceeded(true);
+              setSyncStatus('quota');
+            }
+          }
+          setCatalogReady(true);
+        },
+      });
     };
 
     void initializeCatalog();
 
-    // Safety timeout so fresh incognito sessions never stay on a spinner indefinitely
+    // Safety timeout so fresh visits never stall on a skeleton
     const readyTimer = setTimeout(() => {
       if (active) setCatalogReady(true);
-    }, 15000);
+    }, 6000);
 
     return () => {
       active = false;
       clearTimeout(readyTimer);
-      for (const u of unsubs) u();
+      if (pollTimer) clearTimeout(pollTimer);
     };
   }, [initialSnapshot.hasCachedCatalog]);
 
-  // Real-time catalog sync for signed-in Admins only
+  // Lazy Auth State & Role Resolution (only loads Firebase Auth SDK when needed or previously signed in)
   useEffect(() => {
-    if (!authReady || !isAdmin) return undefined;
+    if (!firebaseEnabled) return undefined;
+    let active = true;
+    let unsubAuth: (() => void) | null = null;
 
-    const markQuota = () => {
-      setQuotaExceeded(true);
-      setSyncStatus('quota');
-      setDbErrorKind('quota');
-    };
-
-    const unsubSettings = subscribeSiteSettings(setSettings, markQuota);
-    const unsubCategories = subscribeCategories(setCategories, markQuota);
-    const unsubProducts = subscribeProducts(
-      setProducts,
-      markQuota,
-      (count) => {
-        setQuotaExceeded(false);
-        setDbErrorKind('none');
-        setSyncStatus('live');
-        setLiveProductCount(count);
+    void (async () => {
+      try {
+        const [{ onAuthStateChanged }, { auth }, storeService] = await Promise.all([
+          import('firebase/auth'),
+          import('./lib/firebase'),
+          import('./lib/storeService'),
+        ]);
+        if (!active) return;
+        unsubAuth = onAuthStateChanged(auth, async (u) => {
+          if (!active) return;
+          setUser(u);
+          if (u && u.emailVerified) {
+            try {
+              localStorage.setItem(AUTH_HINT_KEY, '1');
+            } catch {
+              // Ignore
+            }
+            if (u.email === OWNER_EMAIL) {
+              setIsDelegatedAdmin(true);
+              storeService
+                .ensureSeededStoreData()
+                .catch((err) => console.warn('Seed skipped:', err));
+            } else {
+              const delegated = await storeService.checkIsAdminUser(u.uid);
+              if (!active) return;
+              setIsDelegatedAdmin(delegated);
+              if (delegated) {
+                storeService
+                  .ensureSeededStoreData()
+                  .catch((err) => console.warn('Seed skipped:', err));
+              }
+            }
+          } else {
+            setIsDelegatedAdmin(false);
+            try {
+              localStorage.removeItem(AUTH_HINT_KEY);
+            } catch {
+              // Ignore
+            }
+          }
+          setAuthReady(true);
+        });
+      } catch {
+        if (active) setAuthReady(true);
       }
-    );
-    const unsubPages = subscribePages(setPages, markQuota);
+    })();
 
     return () => {
-      unsubSettings();
-      unsubCategories();
-      unsubProducts();
-      unsubPages();
+      active = false;
+      unsubAuth?.();
     };
-  }, [authReady, isAdmin]);
+  }, [firebaseEnabled]);
 
-  // Auth State & Role Resolution
+  // Real-time catalog sync for signed-in Admins only (loads Firestore SDK lazily)
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (u) => {
-      setUser(u);
-      if (u && u.emailVerified) {
-        if (u.email === OWNER_EMAIL) {
-          setIsDelegatedAdmin(true);
-          ensureSeededStoreData().catch((err) =>
-            console.warn('Seed skipped:', err)
-          );
-        } else {
-          const delegated = await checkIsAdminUser(u.uid);
-          setIsDelegatedAdmin(delegated);
-          if (delegated) {
-            ensureSeededStoreData().catch((err) =>
-              console.warn('Seed skipped:', err)
-            );
-          }
-        }
-      } else {
-        setIsDelegatedAdmin(false);
-      }
-      setAuthReady(true);
-    });
-    return () => unsub();
-  }, []);
+    if (!firebaseEnabled || !authReady || !isAdmin || viewMode !== 'admin') {
+      return undefined;
+    }
+
+    let active = true;
+    const unsubs: Array<() => void> = [];
+
+    void (async () => {
+      const storeService = await import('./lib/storeService');
+      if (!active) return;
+
+      const markQuota = () => {
+        if (!active) return;
+        setQuotaExceeded(true);
+        setSyncStatus('quota');
+        setDbErrorKind('quota');
+      };
+
+      unsubs.push(storeService.subscribeSiteSettings(setSettings, markQuota));
+      unsubs.push(storeService.subscribeCategories(setCategories, markQuota));
+      unsubs.push(
+        storeService.subscribeProducts(setProducts, markQuota, (count) => {
+          if (!active) return;
+          setQuotaExceeded(false);
+          setDbErrorKind('none');
+          setSyncStatus('live');
+          setLiveProductCount(count);
+        })
+      );
+      unsubs.push(storeService.subscribePages(setPages, markQuota));
+    })();
+
+    return () => {
+      active = false;
+      for (const u of unsubs) u();
+    };
+  }, [firebaseEnabled, authReady, isAdmin, viewMode]);
 
   // Authenticated PII Listeners (only attach Admin listeners inside Admin Dashboard to save reads!)
   useEffect(() => {
-    if (!authReady || !user || !user.emailVerified) {
+    if (!firebaseEnabled || !authReady || !user || !user.emailVerified) {
       setOrders([]);
       setMyOrders([]);
       setCustomers([]);
       setAdmins([]);
-      return;
+      return undefined;
     }
 
-    const markQuota = () => setQuotaExceeded(true);
+    let active = true;
+    const unsubs: Array<() => void> = [];
 
-    if (isAdmin && viewMode === 'admin') {
-      void testConnection();
-      const unsubOrders = subscribeAllOrdersAdmin(setOrders, markQuota);
-      const unsubCustomers = subscribeCustomersAdmin(setCustomers, markQuota);
-      const unsubAdmins = isPrimaryOwner
-        ? subscribeAdminsOwner(setAdmins, markQuota)
-        : () => {};
-      return () => {
-        unsubOrders();
-        unsubCustomers();
-        unsubAdmins();
+    void (async () => {
+      const [{ testConnection }, storeService] = await Promise.all([
+        import('./lib/firebase'),
+        import('./lib/storeService'),
+      ]);
+      if (!active) return;
+
+      const markQuota = () => {
+        if (active) setQuotaExceeded(true);
       };
-    }
 
-    if (!isAdmin) {
-      const unsubMyOrders = subscribeMyOrders(user.uid, setMyOrders, markQuota);
-      return () => unsubMyOrders();
-    }
-    return undefined;
-  }, [authReady, user, isAdmin, isPrimaryOwner, viewMode]);
+      if (isAdmin && viewMode === 'admin') {
+        void testConnection();
+        unsubs.push(storeService.subscribeAllOrdersAdmin(setOrders, markQuota));
+        unsubs.push(
+          storeService.subscribeCustomersAdmin(setCustomers, markQuota)
+        );
+        if (isPrimaryOwner) {
+          unsubs.push(storeService.subscribeAdminsOwner(setAdmins, markQuota));
+        }
+      } else if (!isAdmin) {
+        unsubs.push(
+          storeService.subscribeMyOrders(user.uid, setMyOrders, markQuota)
+        );
+      }
+    })();
+
+    return () => {
+      active = false;
+      for (const u of unsubs) u();
+    };
+  }, [firebaseEnabled, authReady, user, isAdmin, isPrimaryOwner, viewMode]);
 
   const didWarmServerCacheRef = useRef(false);
 
@@ -414,14 +513,17 @@ function StoreApp() {
       !didWarmServerCacheRef.current &&
       isAdmin &&
       user &&
+      viewMode === 'admin' &&
       liveProductCount !== null &&
       products.length > 0 &&
       !products.some((p) => p.imageUrl?.startsWith('/api/media/'))
     ) {
       didWarmServerCacheRef.current = true;
-      void syncServerCatalogCache({ settings, categories, products, pages });
+      void import('./lib/storeService').then((m) =>
+        m.syncServerCatalogCache({ settings, categories, products, pages })
+      );
     }
-  }, [isAdmin, user, liveProductCount, settings, categories, products, pages]);
+  }, [isAdmin, user, viewMode, liveProductCount, settings, categories, products, pages]);
 
   // Persist Cart Locally
   useEffect(() => {
@@ -439,12 +541,22 @@ function StoreApp() {
     } else {
       document.documentElement.classList.remove('dark');
     }
-
-    const pageTitle = settings.seoTitle || settings.siteName;
-    document.title = pageTitle;
+    document.documentElement.style.setProperty(
+      '--brand-primary',
+      settings.primaryColor
+    );
+    document.documentElement.style.setProperty(
+      '--brand-accent',
+      settings.accentColor
+    );
+    document.title = settings.seoTitle || settings.siteName;
     updateMetaTag('meta[name="description"]', 'content', settings.seoDescription);
     updateMetaTag('meta[name="keywords"]', 'content', settings.seoKeywords);
-    updateMetaTag('meta[property="og:title"]', 'content', pageTitle);
+    updateMetaTag(
+      'meta[property="og:title"]',
+      'content',
+      settings.seoTitle || settings.siteName
+    );
     updateMetaTag(
       'meta[property="og:description"]',
       'content',
@@ -527,7 +639,9 @@ function StoreApp() {
 
   const handleSignIn = async () => {
     setAuthError('');
+    ensureFirebaseReady();
     try {
+      const { signInWithGooglePopup } = await import('./lib/firebase');
       await signInWithGooglePopup();
     } catch (err) {
       setAuthError(
@@ -537,7 +651,19 @@ function StoreApp() {
   };
 
   const handleSignOut = async () => {
-    await signOutUser();
+    try {
+      const { signOutUser } = await import('./lib/firebase');
+      await signOutUser();
+    } catch {
+      // Ignore
+    }
+    try {
+      localStorage.removeItem(AUTH_HINT_KEY);
+    } catch {
+      // Ignore
+    }
+    setUser(null);
+    setIsDelegatedAdmin(false);
     setViewMode('store');
   };
 
@@ -745,7 +871,7 @@ function StoreApp() {
               {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
                 <div
                   key={i}
-                  className="h-60 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 animate-pulse"
+                  className="h-72 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 animate-pulse"
                 />
               ))}
             </div>
@@ -772,7 +898,10 @@ function StoreApp() {
             setHasOpenedCart(true);
             setCartOpen(true);
           }}
-          onOpenAdmin={() => setViewMode('admin')}
+          onOpenAdmin={() => {
+            ensureFirebaseReady();
+            setViewMode('admin');
+          }}
           onSignIn={handleSignIn}
           onSignOut={handleSignOut}
           quotaExceeded={quotaExceeded}

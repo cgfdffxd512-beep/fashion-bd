@@ -1,5 +1,5 @@
 import React from 'react';
-import { isQuotaExceededError } from '../lib/firebase';
+import { isQuotaExceededError } from '../lib/fastCatalog';
 
 interface State {
   hasError: boolean;

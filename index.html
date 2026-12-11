@@ -59,11 +59,19 @@
     <script>
       try {
         if (!localStorage.getItem('fbd_cache_products') || localStorage.getItem('fbd_cache_version') !== '3') {
-          window.__FBD_BOOT_PROMISE__ = fetch('/api/storefront-bootstrap', { cache: 'no-store' })
+          var ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          var t = ac ? setTimeout(function () { ac.abort(); }, 2800) : null;
+          window.__FBD_BOOT_PROMISE__ = fetch('/api/storefront-bootstrap', {
+            cache: 'no-store',
+            signal: ac ? ac.signal : undefined
+          })
             .then(function (r) {
-              return r.ok ? r.json() : null;
+              if (t) clearTimeout(t);
+              var ct = r.headers.get('content-type') || '';
+              return r.ok && ct.indexOf('application/json') !== -1 ? r.json() : null;
             })
             .catch(function () {
+              if (t) clearTimeout(t);
               return null;
             });
         }
@@ -97,8 +105,20 @@
       }
     </script>
   </head>
-  <body class="antialiased">
-    <div id="root"></div>
+  <body class="antialiased" style="margin:0;background:#F8F9FB;font-family:'Hind Siliguri','Plus Jakarta Sans',system-ui,sans-serif">
+    <div id="root">
+      <div style="min-height:100vh;background:#F8F9FB">
+        <header style="height:64px;background:linear-gradient(135deg,#F97316 0%,#EA580C 100%);border-bottom-left-radius:16px;border-bottom-right-radius:16px;padding:0 16px;display:flex;align-items:center;color:#fff;box-shadow:0 4px 6px -1px rgba(0,0,0,.1)">
+          <div style="display:flex;align-items:center;gap:10px">
+            <div style="width:40px;height:40px;border-radius:12px;background:#fff;color:#F97316;font-weight:800;font-size:15px;display:flex;align-items:center;justify-content:center">FB</div>
+            <div>
+              <div style="font-size:17px;font-weight:700;line-height:1.2">Fashion BD</div>
+              <div style="font-size:11px;opacity:.92">বাংলাদেশ ফ্যাশন কালেকশন</div>
+            </div>
+          </div>
+        </header>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

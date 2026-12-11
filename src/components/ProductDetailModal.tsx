@@ -1,6 +1,6 @@
 import { MessageCircle, Minus, Plus, ShoppingBag, X } from 'lucide-react';
 import { useState } from 'react';
-import { formatWhatsAppDigits } from '../lib/storeService';
+import { formatWhatsAppDigits } from '../lib/fastCatalog';
 import type { Product, SiteSettings } from '../types/store';
 import { SmartImage } from './SmartImage';
 

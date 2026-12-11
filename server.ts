@@ -186,6 +186,7 @@ function buildOrderMessageText(payload: {
 
 interface StorefrontCacheSnapshot {
   updatedAt: number;
+  partial?: boolean;
   settings: Record<string, unknown> | null;
   categories: Array<Record<string, unknown>>;
   products: Array<Record<string, unknown>>;
@@ -354,7 +355,7 @@ async function fetchFirestoreCollection(
         from: [{ collectionId: collectionName }],
       },
     }),
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(12000),
   });
 
   if (!resp.ok) {
@@ -373,6 +374,60 @@ async function fetchFirestoreCollection(
   }
 
   return items;
+}
+
+async function fetchFirestoreCollectionPage(
+  fbCfg: FirebasePublicConfig,
+  collectionName: string,
+  limit: number,
+  startAfterDocName?: string
+): Promise<{
+  items: Array<Record<string, unknown>>;
+  lastDocName: string | null;
+}> {
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    fbCfg.projectId
+  )}/databases/${encodeURIComponent(
+    fbCfg.firestoreDatabaseId
+  )}/documents:runQuery?key=${encodeURIComponent(fbCfg.apiKey)}`;
+
+  const structuredQuery: Record<string, unknown> = {
+    from: [{ collectionId: collectionName }],
+    orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+    limit,
+  };
+  if (startAfterDocName) {
+    structuredQuery.startAt = {
+      values: [{ referenceValue: startAfterDocName }],
+      before: false,
+    };
+  }
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ structuredQuery }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!resp.ok) {
+    throw await parseFirestoreError(resp);
+  }
+
+  const rows = (await resp.json()) as Array<{
+    document?: { name: string; fields?: Record<string, FirestoreValue> };
+  }>;
+
+  const items: Array<Record<string, unknown>> = [];
+  let lastDocName: string | null = null;
+  for (const row of rows) {
+    if (!row.document) continue;
+    lastDocName = row.document.name;
+    const id = row.document.name.split('/').pop() || '';
+    items.push({ id, ...decodeFirestoreFields(row.document.fields) });
+  }
+
+  return { items, lastDocName };
 }
 
 function shortHash(val: string): string {
@@ -451,13 +506,14 @@ function sendPublicBootstrap(
     };
   }
 
-  const cacheKey = `${source}|${quotaLimited ? 1 : 0}`;
+  const cacheKey = `${source}|${quotaLimited ? 1 : 0}|${snapshot.partial ? 1 : 0}`;
   let entry = memoryPublicCache.responses.get(cacheKey);
   if (!entry) {
     const jsonBuf = Buffer.from(
       JSON.stringify({
         ok: true,
         source,
+        ...(snapshot.partial ? { partial: true } : {}),
         ...(quotaLimited ? { quotaLimited: true } : {}),
         ...memoryPublicCache.payload,
       }),
@@ -488,6 +544,59 @@ function sendPublicBootstrap(
   res.send(entry.jsonBuf);
 }
 
+let inflightBackfill: Promise<void> | null = null;
+
+function backfillRemainingProducts(
+  fbCfg: FirebasePublicConfig,
+  baseSnapshot: StorefrontCacheSnapshot,
+  initialCursor: string
+): void {
+  if (inflightBackfill) return;
+  inflightBackfill = (async () => {
+    const PAGE_SIZE = 24;
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const p of baseSnapshot.products) {
+      if (typeof p.id === 'string') byId.set(p.id, p);
+    }
+
+    let cursor: string | null = initialCursor;
+    let maxPages = 30;
+    try {
+      while (cursor && maxPages-- > 0) {
+        const page = await fetchFirestoreCollectionPage(
+          fbCfg,
+          'products',
+          PAGE_SIZE,
+          cursor
+        );
+        if (page.items.length === 0) break;
+        for (const p of page.items) {
+          if (typeof p.id === 'string') byId.set(p.id, p);
+        }
+        cursor = page.items.length >= PAGE_SIZE ? page.lastDocName : null;
+      }
+    } catch (err) {
+      if (err instanceof FirestoreRestError && err.isQuota) {
+        lastQuotaErrorAt = Date.now();
+      }
+    }
+
+    const allProducts = Array.from(byId.values()).sort(
+      (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
+    );
+    writeDiskSnapshot({
+      updatedAt: Date.now(),
+      partial: false,
+      settings: baseSnapshot.settings,
+      categories: baseSnapshot.categories,
+      products: allProducts,
+      pages: baseSnapshot.pages,
+    });
+  })().finally(() => {
+    inflightBackfill = null;
+  });
+}
+
 async function fetchCatalogFromFirestoreRest(): Promise<StorefrontCacheSnapshot | null> {
   if (inflightBootstrapFetch) {
     return inflightBootstrapFetch;
@@ -497,25 +606,32 @@ async function fetchCatalogFromFirestoreRest(): Promise<StorefrontCacheSnapshot 
     const fbCfg = loadFirebasePublicConfig();
     if (!fbCfg) return null;
 
-    const [settings, rawCategories, rawProducts, rawPages] = await Promise.all([
-      fetchFirestoreDocument(fbCfg, 'settings/site'),
-      fetchFirestoreCollection(fbCfg, 'categories'),
-      fetchFirestoreCollection(fbCfg, 'products'),
-      fetchFirestoreCollection(fbCfg, 'pages'),
-    ]);
+    const FIRST_BATCH = 20;
+    const [settings, rawCategories, firstProductsPage, rawPages] =
+      await Promise.all([
+        fetchFirestoreDocument(fbCfg, 'settings/site'),
+        fetchFirestoreCollection(fbCfg, 'categories'),
+        fetchFirestoreCollectionPage(fbCfg, 'products', FIRST_BATCH),
+        fetchFirestoreCollection(fbCfg, 'pages'),
+      ]);
 
     const categories = rawCategories.sort(
       (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
     );
-    const products = rawProducts.sort(
+    const products = firstProductsPage.items.sort(
       (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
     );
     const pages = rawPages.sort(
       (a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
     );
 
+    const hasMore =
+      firstProductsPage.items.length >= FIRST_BATCH &&
+      Boolean(firstProductsPage.lastDocName);
+
     const snapshot: StorefrontCacheSnapshot = {
       updatedAt: Date.now(),
+      partial: hasMore,
       settings,
       categories,
       products,
@@ -523,6 +639,11 @@ async function fetchCatalogFromFirestoreRest(): Promise<StorefrontCacheSnapshot 
     };
     lastQuotaErrorAt = 0;
     writeDiskSnapshot(snapshot);
+
+    if (hasMore && firstProductsPage.lastDocName) {
+      backfillRemainingProducts(fbCfg, snapshot, firstProductsPage.lastDocName);
+    }
+
     return snapshot;
   })();
 
